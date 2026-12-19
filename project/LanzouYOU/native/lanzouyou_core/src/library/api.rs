@@ -37,6 +37,35 @@ pub(crate) struct ItemContext {
 }
 
 pub(crate) fn parse_file_page(raw: &str, context: &ItemContext) -> CoreResult<PageState> {
+    let data: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}').trim())
+        .map_err(|_| CoreError::parse("蓝奏接口返回了无效 JSON"))?;
+    if state(&data) == 2 {
+        let info = first_string(&data, &["info", "msg", "inf"]);
+        let text = data.get("text").and_then(Value::as_str).unwrap_or("");
+        let has_entries = ["text", "item"]
+            .iter()
+            .any(|key| data.get(*key).and_then(Value::as_array).is_some_and(|items| !items.is_empty()));
+        if has_entries {
+            return parse_page(raw, context, &["text", "item"], false, "目录接口返回异常");
+        }
+        let password_hint = ["密码", "提取码", "访问码", "口令", "password"]
+            .iter()
+            .any(|marker| info.to_ascii_lowercase().contains(marker));
+        let empty = !password_hint
+            && (super::html::is_empty_directory_message(&info)
+                || super::html::is_empty_directory_message(&strip_text(text)));
+        if !empty {
+            // Existing mirrors and fixtures emit a bare zt=2 as end-of-list.
+            // Only an explicit non-empty message is allowed to surface as an
+            // error, so a real password/busy response can no longer be hidden
+            // behind the empty-directory state.
+            if info.trim().is_empty() && text.trim().is_empty() {
+                return Ok(PageState::End);
+            }
+            return Err(remote_message(&data, "目录接口返回异常"));
+        }
+        return Ok(PageState::End);
+    }
     parse_page(raw, context, &["text", "item"], false, "目录接口返回异常")
 }
 
@@ -133,8 +162,7 @@ fn parse_page(
         .map_err(|_| CoreError::parse("蓝奏接口返回了无效 JSON"))?;
     match state(&data) {
         4 => return Ok(PageState::Busy),
-        2 => return Ok(PageState::End),
-        1 => {}
+        1 | 2 => {}
         _ => return Err(remote_message(&data, fallback)),
     }
     let values = array_keys
@@ -498,5 +526,40 @@ mod tests {
         let json = serde_json::to_string(&items).unwrap();
         assert!(!json.contains("evil.example"));
         assert!(!json.contains("must-not-emit"));
+    }
+
+    #[test]
+    fn plus_2_2_4_recognizes_zt_one_and_wording_based_empty_directories() {
+        for raw in [
+            r#"{"zt":1}"#,
+            r#"{"zt":1,"text":[]}"#,
+            r#"{"zt":2,"info":"文件夹为空"}"#,
+            r#"{"zt":2,"info":"目录下暂无文件"}"#,
+            r#"{"zt":2,"info":"没有任何内容"}"#,
+            r#"{"zt":2,"text":"空目录"}"#,
+        ] {
+            assert!(
+                matches!(parse_file_page(raw, &context()), Ok(PageState::End)),
+                "{raw}"
+            );
+        }
+        let items = r#"{"zt":2,"info":"文件夹为空","text":[{"id":"a","name_all":"保留.apk"}]}"#;
+        assert!(matches!(
+            parse_file_page(items, &context()),
+            Ok(PageState::Items { .. })
+        ));
+    }
+
+    #[test]
+    fn plus_2_2_4_does_not_hide_password_or_other_errors_as_empty() {
+        let password = parse_file_page(r#"{"zt":2,"info":"访问密码不正确"}"#, &context())
+            .unwrap_err();
+        assert_eq!(password.code, "password_required");
+        let password_hint =
+            parse_file_page(r#"{"zt":2,"info":"请输入提取码，文件夹为空"}"#, &context())
+                .unwrap_err();
+        assert_eq!(password_hint.code, "password_required");
+        let server = parse_file_page(r#"{"zt":2,"info":"服务器繁忙"}"#, &context()).unwrap_err();
+        assert_ne!(server.code, "password_required");
     }
 }

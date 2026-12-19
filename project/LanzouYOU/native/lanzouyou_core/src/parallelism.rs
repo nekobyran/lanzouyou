@@ -7,10 +7,10 @@ const MIB: u64 = 1024 * 1024;
 const NETWORK_STACK_ESTIMATE_BYTES: u64 = 256 * 1024;
 const BLOCKING_STACK_ESTIMATE_BYTES: u64 = 512 * 1024;
 const SEARCH_WORKER_ESTIMATE_BYTES: u64 = 2 * 1024 * 1024;
-// Full-source search fans out to one request per source; 96 concurrent workers
-// made the whole egress IP look like an attack. Twelve keeps wide throughput
-// without the WAF-triggering burst.
-pub(crate) const MAX_SEARCH_WORKERS: usize = 24;
+// Plus 2.2.5 allows search to grow with the device budget up to this ceiling.
+// The global executor stays demand-driven and the source scheduler still ramps
+// from a small warm-up window, shrinking when failures outweigh progress.
+pub(crate) const MAX_SEARCH_WORKERS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeviceCapacity {
@@ -161,12 +161,17 @@ mod tests {
     fn test_search_io_budget_allows_wide_io_on_two_cpu_with_memory() {
         let device = DeviceCapacity {
             logical_cpus: 2,
-            available_memory_bytes: Some(382 * MIB),
+            available_memory_bytes: Some(1024 * MIB),
         };
         let workers = device.search_workers(2_016);
         assert_eq!(workers, MAX_SEARCH_WORKERS);
-        assert_eq!(workers, 24);
+        assert_eq!(workers, 256);
         assert_eq!(device.network_capacity(), 8);
+        let smaller = DeviceCapacity {
+            logical_cpus: 2,
+            available_memory_bytes: Some(382 * MIB),
+        };
+        assert_eq!(smaller.search_workers(2_016), 95);
     }
 
     #[test]

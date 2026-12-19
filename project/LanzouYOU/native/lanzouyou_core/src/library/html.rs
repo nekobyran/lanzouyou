@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Url;
 use scraper::{Html, Selector};
@@ -240,6 +241,19 @@ pub(crate) fn verification_required_error(url: &str) -> CoreError {
         .with_details(json!({ "url": url }))
 }
 
+static DIRECTORY_EMPTY_MESSAGE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:^|\s)(?:没有了|没有更多(?:文件|内容)?|暂无(?:文件|内容)?|无(?:更多)?文件|没有(?:任何)?(?:文件|内容)|暂无(?:任何)?(?:文件|内容)|no\s*files?|no\s*more(?:\s*files?)?|empty)(?:\s|$|[。，、；;,.!！])|(?:文件夹|目录)(?:下|内|里)?(?:暂时?)?(?:为空|是空的|没有(?:任何)?(?:文件|内容)|暂无(?:任何)?(?:文件|内容))|(?:空的?|空)(?:文件夹|目录)")
+        .expect("valid empty directory message pattern")
+});
+
+/// Plus 2.2.4 empty-directory wording. Password hints are handled by the
+/// caller and must never be accepted as an empty-directory proof.
+pub(crate) fn is_empty_directory_message(message: &str) -> bool {
+    let normalized = message
+        .replace(['\u{3000}', '\t', '\r', '\n'], " ");
+    DIRECTORY_EMPTY_MESSAGE.is_match(&normalized)
+}
+
 fn directory_empty_hint(html: &str, has_listing_endpoint: bool) -> bool {
     if !has_listing_endpoint {
         return false;
@@ -249,19 +263,7 @@ fn directory_empty_hint(html: &str, has_listing_endpoint: bool) -> bool {
         .unwrap_or_else(|_| html.to_owned());
     let visible = strip(&without_scripts).to_ascii_lowercase();
     let compact = visible.split_whitespace().collect::<Vec<_>>().join(" ");
-    [
-        "没有了",
-        "没有更多文件",
-        "没有更多内容",
-        "暂无文件",
-        "暂无内容",
-        "无更多文件",
-        "no files",
-        "no more files",
-        "empty",
-    ]
-    .into_iter()
-    .any(|marker| compact.contains(marker))
+    is_empty_directory_message(&compact)
 }
 
 fn hidden_directory_file_id(html: &str) -> String {

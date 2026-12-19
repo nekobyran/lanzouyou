@@ -2,7 +2,7 @@
 
 [package]
 name = "lanzouyou-mustyou"
-version = "1.0.3-mustyou.1"
+version = "1.0.3-mustyou.2"
 edition = "2024"
 
 [dependencies]

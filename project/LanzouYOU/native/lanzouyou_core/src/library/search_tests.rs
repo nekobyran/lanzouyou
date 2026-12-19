@@ -64,7 +64,7 @@ fn test_search_two_cpu_pressure_never_increases_target_or_exceeds_demand() {
 
 #[test]
 fn test_global_search_executor_caps_workers_and_finishes_thousand_tasks() {
-    let executor = GlobalSearchExecutor::new(97);
+    let executor = GlobalSearchExecutor::new(crate::parallelism::MAX_SEARCH_WORKERS + 31);
     assert_eq!(
         executor.worker_count(),
         crate::parallelism::MAX_SEARCH_WORKERS

@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "lanzouyou-mustyou"
-version = "1.0.3-mustyou.1"
+version = "1.0.3-mustyou.2"
 dependencies = [
  "lanzouyou_core",
  "rustui-rust",
