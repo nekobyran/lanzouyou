@@ -385,7 +385,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let first = cache
             .resolve_at(
-                "https://www.lanzouw.com/b1",
+                "https://www.lanzoux.com/b10",
                 "",
                 &SecurityPolicy::Production,
                 Duration::ZERO,
@@ -397,7 +397,7 @@ mod tests {
             .unwrap();
         let cached = cache
             .resolve_at(
-                "https://www.lanzouw.com/b1",
+                "https://www.lanzoux.com/b10",
                 "",
                 &SecurityPolicy::Production,
                 Duration::from_millis(3_599_999),
@@ -406,7 +406,7 @@ mod tests {
             .unwrap();
         let refreshed = cache
             .resolve_at(
-                "https://www.lanzouw.com/b1",
+                "https://www.lanzoux.com/b10",
                 "",
                 &SecurityPolicy::Production,
                 Duration::from_millis(3_600_000),
@@ -437,7 +437,7 @@ mod tests {
                 start.wait();
                 cache
                     .resolve_at(
-                        "https://www.lanzouw.com/b100",
+                        "https://www.lanzoux.com/b100",
                         "code",
                         &SecurityPolicy::Production,
                         Duration::ZERO,
@@ -469,7 +469,7 @@ mod tests {
         for code in ["one", "two", "one"] {
             cache
                 .resolve_at(
-                    "https://www.lanzouw.com/b-code",
+                    "https://www.lanzoux.com/b-code",
                     code,
                     &SecurityPolicy::Production,
                     Duration::ZERO,
@@ -482,8 +482,8 @@ mod tests {
         }
 
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        let first = cache_key("https://www.lanzouw.com/b-code", "one");
-        let second = cache_key("https://www.lanzouw.com/b-code", "two");
+        let first = cache_key("https://www.lanzoux.com/b-code", "one");
+        let second = cache_key("https://www.lanzoux.com/b-code", "two");
         assert_ne!(first, second);
         assert_eq!(first.access_code, "one");
         assert_eq!(second.access_code, "two");
@@ -494,7 +494,7 @@ mod tests {
         let cache = DirectLinkCache::with_ttl(DIRECT_LINK_TTL);
         let first = cache
             .resolve_at(
-                "https://www.lanzouw.com/b-cas",
+                "https://www.lanzoux.com/b-cas",
                 "",
                 &SecurityPolicy::Production,
                 Duration::ZERO,
@@ -504,7 +504,7 @@ mod tests {
         assert!(cache.invalidate(&first));
         let second = cache
             .resolve_at(
-                "https://www.lanzouw.com/b-cas",
+                "https://www.lanzoux.com/b-cas",
                 "",
                 &SecurityPolicy::Production,
                 Duration::from_millis(1),
@@ -515,7 +515,7 @@ mod tests {
         assert!(!cache.invalidate(&first));
         let still_second = cache
             .resolve_at(
-                "https://www.lanzouw.com/b-cas",
+                "https://www.lanzoux.com/b-cas",
                 "",
                 &SecurityPolicy::Production,
                 Duration::from_millis(2),
@@ -539,7 +539,7 @@ mod tests {
             workers.push(thread::spawn(move || {
                 start.wait();
                 cache.resolve_at(
-                    "https://www.lanzouw.com/b-fail",
+                    "https://www.lanzoux.com/b-fail",
                     "",
                     &SecurityPolicy::Production,
                     Duration::ZERO,
@@ -559,7 +559,7 @@ mod tests {
 
         let retry = cache
             .resolve_at(
-                "https://www.lanzouw.com/b-fail",
+                "https://www.lanzoux.com/b-fail",
                 "",
                 &SecurityPolicy::Production,
                 Duration::from_millis(1),

@@ -314,7 +314,7 @@ mod tests {
         LibraryItem {
             source_id: "source".to_owned(),
             title: format!("item-{index}"),
-            url: format!("https://www.lanzouw.com/item-{index}"),
+            url: format!("https://www.lanzoux.com/item-{index}"),
             ..LibraryItem::default()
         }
     }

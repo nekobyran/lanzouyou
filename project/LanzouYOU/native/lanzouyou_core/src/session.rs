@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 
 use crate::{
     error::{CoreError, CoreResult},
-    http_client::{merge_cookie_headers, response_cookies, HttpClient},
+    fragment::{self, FragmentManifest},
+    http_client::{merge_cookie_headers, HttpClient},
     model::{CloudItem, ManagedMetadata, ShareRecord},
     parser, validation,
 };
@@ -44,23 +45,48 @@ impl SessionClient {
         validation::required(account, "account", 128)?;
         validation::required(password, "password", 256)?;
         let form = map(&[
-            ("task", "3"),
-            ("uid", account),
-            ("pwd", password),
-            ("setSessionId", ""),
-            ("setSig", ""),
-            ("setScene", ""),
-            ("setTocen", ""),
-            ("formhash", ""),
+            ("task", "uselogin"),
+            ("username", account),
+            ("password", password),
+            ("ref", "up.woozooo.com"),
         ]);
-        let url = format!("{}/mlogin.php", self.http.bases.up);
-        self.http.get(&url, "", &[])?;
-        let login_url = format!("{url}?istoken=3");
-        let response = self.http.post_form_no_redirect(&login_url, "", &form)?;
-        parser::api_json(response.text()?)?;
-        let response_cookie = response_cookies(&response.headers);
-        let cookie =
-            merge_cookie_headers(&response_cookie, &self.http.cookies_for_url(&login_url)?);
+        let url = format!("{}/accounts.php", self.http.bases.accounts);
+        let entry_url = format!("{url}?action=login&ref=up.woozooo.com");
+        self.http.get(&entry_url, "", &[])?;
+        let response = self
+            .http
+            .post_form_ajax_no_redirect(&url, "", &form, &entry_url)?;
+        let value = parser::api_json(response.text()?)?;
+        if value.get("zt").and_then(parser::value_as_i64) != Some(1) {
+            return Err(CoreError::remote("官方未确认登录", false));
+        }
+        let handoff = value["msgs"]
+            .as_str()
+            .ok_or_else(|| CoreError::parse("登录响应缺少授权转接地址"))?;
+        let handoff = reqwest::Url::parse(&entry_url)
+            .unwrap()
+            .join(handoff)
+            .map_err(|_| CoreError::parse("登录授权转接地址无效"))?;
+        let trusted = handoff.scheme() == "https"
+            && handoff
+                .host_str()
+                .is_some_and(|host| host == "woozooo.com" || host.ends_with(".woozooo.com"))
+            && handoff.username().is_empty()
+            && handoff.password().is_none();
+        #[cfg(test)]
+        let trusted = trusted || handoff.origin().ascii_serialization() == self.http.bases.accounts;
+        if !trusted {
+            return Err(CoreError::parse("官方授权转接地址不属于蓝奏云"));
+        }
+        self.http.get(handoff.as_str(), "", &[])?;
+        let cookie = merge_cookie_headers(
+            &self
+                .http
+                .cookies_for_url(&format!("{}/mydisk.php", self.http.bases.pc))?,
+            &self
+                .http
+                .cookies_for_url(&format!("{}/fileup.php", self.http.bases.up))?,
+        );
         if cookie.is_empty() {
             return Err(CoreError::remote("登录成功但未收到会话 cookie", false));
         }
@@ -69,6 +95,12 @@ impl SessionClient {
             self.clear();
             return Err(error);
         }
+        self.cookie = merge_cookie_headers(
+            &self.cookie,
+            &self
+                .http
+                .cookies_for_url(&format!("{}/mydisk.php", self.http.bases.pc))?,
+        );
         Ok(json!({"cookie": self.cookie, "authenticated": true}))
     }
 
@@ -324,11 +356,16 @@ impl SessionClient {
         }
         if is_folder {
             let share = self.share_record(id, true)?;
+            let stored_description =
+                fragment::preserve_fragment_description(&share.description, description)?;
+            if stored_description.chars().count() > 4000 {
+                return Err(CoreError::invalid("description 与分片标记合并后过长"));
+            }
             self.task(map(&[
                 ("task", "4"),
                 ("folder_id", id),
                 ("folder_name", &share.name),
-                ("folder_description", description),
+                ("folder_description", &stored_description),
             ]))?;
         } else {
             self.task(map(&[
@@ -386,11 +423,16 @@ impl SessionClient {
 
     pub fn get_description(&self, id: &str, is_folder: bool) -> CoreResult<Value> {
         let metadata = self.managed_metadata(id, is_folder)?;
+        let description = if is_folder {
+            fragment::visible_description(&metadata.description)
+        } else {
+            metadata.description
+        };
         Ok(json!({
             "id": id,
             "isFolder": is_folder,
             "name": metadata.name,
-            "description": metadata.description,
+            "description": description,
         }))
     }
 
@@ -405,15 +447,34 @@ impl SessionClient {
             // that failure to its caller.
             self.resolve_direct_url(&record.url, &record.password).ok()
         };
-        Ok(json!({
+        let fragmented =
+            is_folder && FragmentManifest::parse_description(&record.description)?.is_some();
+        let description = if is_folder {
+            fragment::visible_description(&record.description)
+        } else {
+            record.description
+        };
+        let mut result = json!({
             "id": id,
             "isFolder": is_folder,
             "name": record.name,
             "shareUrl": record.url,
             "password": record.password,
-            "description": record.description,
-            "directUrl": direct_url
-        }))
+            "description": description,
+            "directUrl": direct_url,
+            "fragmented": fragmented,
+        });
+        if fragmented {
+            let fragment_info = self.fragment_share_info(id)?;
+            if let (Some(result), Some(fragment_info)) =
+                (result.as_object_mut(), fragment_info.as_object())
+            {
+                for (key, value) in fragment_info {
+                    result.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        crate::cloud_driver::with_resource_url(result)
     }
 
     pub(crate) fn resolve_direct_url(&self, share_url: &str, password: &str) -> CoreResult<String> {
@@ -450,6 +511,8 @@ impl SessionClient {
         let ajax_path = parser::ajax_endpoint(&parameter_source)
             .or_else(|| parser::ajax_endpoint(&page_html))
             .or_else(|| parser::ajax_endpoint(first_html))
+            .or_else(|| parser::fn_ajax_endpoint(&parameter_source))
+            .or_else(|| parser::fn_ajax_endpoint(&page_html))
             .or_else(|| {
                 let modern = ["ajax", ".", "php"].concat();
                 page_html.contains(&modern).then_some(modern)
@@ -657,15 +720,14 @@ fn unique_created_folder_id(
     after: &HashSet<String>,
 ) -> CoreResult<String> {
     let mut created = after.difference(before);
-    let id = created.next().cloned();
-    if id.is_some() && created.next().is_none() {
-        return Ok(id.expect("checked some"));
+    match (created.next().cloned(), created.next()) {
+        (Some(id), None) => Ok(id),
+        _ => Err(CoreError::new(
+            "missing_created_folder_id",
+            "目录已提交创建，但无法安全确认唯一的新目录 ID",
+            false,
+        )),
     }
-    Err(CoreError::new(
-        "missing_created_folder_id",
-        "目录已提交创建，但无法安全确认唯一的新目录 ID",
-        false,
-    ))
 }
 
 pub(crate) fn map(values: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -927,7 +989,7 @@ mod tests {
             let mut buffer = [0_u8; 4096];
             let read = stream.read(&mut buffer).unwrap();
             let first = String::from_utf8_lossy(&buffer[..read]).to_string();
-            if !first.starts_with("GET /mlogin.php ") {
+            if !first.starts_with("GET /accounts.php?action=login&ref=up.woozooo.com ") {
                 let body = r#"{"zt":0,"info":"missing preflight"}"#;
                 write!(
                     stream,
@@ -948,12 +1010,14 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let read = stream.read(&mut buffer).unwrap();
             let second = String::from_utf8_lossy(&buffer[..read]).to_string();
-            assert!(second.starts_with("POST /mlogin.php?istoken=3 "));
+            assert!(second.starts_with("POST /accounts.php "));
             assert!(second.contains("acw_tc=preflight"));
-            let body = r#"{"zt":1,"info":"ok"}"#;
+            assert!(second.contains("task=uselogin"));
+            assert!(second.contains("username=account"));
+            let body = format!(r#"{{"zt":1,"msgs":"http://{address}/account-handoff"}}"#);
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nSet-Cookie: ylogin=session; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();
@@ -961,9 +1025,16 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let read = stream.read(&mut buffer).unwrap();
             let third = String::from_utf8_lossy(&buffer[..read]).to_string();
-            assert!(third.starts_with("GET /mydisk.php?"));
-            assert!(third.contains("acw_tc=preflight"));
-            assert!(third.contains("ylogin=session"));
+            assert!(third.starts_with("GET /account-handoff "));
+            let body = "authorization handoff";
+            write!(stream, "HTTP/1.1 200 OK\r\nSet-Cookie: ylogin=session; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let read = stream.read(&mut buffer).unwrap();
+            let fourth = String::from_utf8_lossy(&buffer[..read]).to_string();
+            assert!(fourth.starts_with("GET /mydisk.php?"));
+            assert!(fourth.contains("acw_tc=preflight"));
+            assert!(fourth.contains("ylogin=session"));
             let body = "<script>var url='?uid=123&x=1'; data:{'vei':'456'}</script>";
             write!(
                 stream,

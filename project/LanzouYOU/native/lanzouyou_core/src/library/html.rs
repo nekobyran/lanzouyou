@@ -1,6 +1,11 @@
 use std::collections::BTreeMap;
 
 use regex::Regex;
+use reqwest::Url;
+use scraper::{Html, Selector};
+use serde_json::json;
+
+use crate::error::CoreError;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PageTemplate {
@@ -26,6 +31,7 @@ pub(crate) struct ParsedPage {
     pub static_folders: Vec<StaticFolder>,
     pub template: PageTemplate,
     pub cancelled: bool,
+    pub empty_hint: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,17 +50,31 @@ pub(crate) struct StaticFolder {
     pub description: String,
 }
 
-pub(crate) fn parse_page(html: &str) -> ParsedPage {
+pub(crate) fn parse_page(html: &str, base_url: &Url) -> ParsedPage {
     let template = page_template(html);
-    let listing_endpoint = capture(
+    let mut listing_endpoint = capture(
         html,
-        r#"url\s*:\s*['\"]([^'\"]*filemoreajax\.php\?file=\d+[^'\"]*)['\"]"#,
+        r#"url\s*[:=]\s*['\"]([^'\"]*filemoreajax\.php\?(?:file|uid)=[0-9A-Za-z_-]+[^'\"]*)['\"]"#,
     );
+    let hidden_file_id = hidden_directory_file_id(html);
+    if listing_endpoint.is_empty() && !hidden_file_id.is_empty() {
+        listing_endpoint = format!("/filemoreajax.php?file={hidden_file_id}");
+    }
     let mut form = form_values(html);
-    let fid = capture(&listing_endpoint, r"[?&]file=([^&#]+)");
+    let uid = capture(&listing_endpoint, r"[?&]uid=([^&#]+)");
+    let default_lx = if uid.is_empty() { "2" } else { "1" };
+    let fid = if uid.is_empty() {
+        capture(&listing_endpoint, r"[?&]file=([^&#]+)")
+    } else {
+        form.insert("uid".to_owned(), uid);
+        "1".to_owned()
+    };
     form.insert("fid".to_owned(), fid.clone());
+    if !hidden_file_id.is_empty() {
+        form.insert("ls".to_owned(), "1".to_owned());
+    }
     form.entry("lx".to_owned())
-        .or_insert_with(|| "2".to_owned());
+        .or_insert_with(|| default_lx.to_owned());
     form.entry("rep".to_owned())
         .or_insert_with(|| "0".to_owned());
     form.entry("up".to_owned())
@@ -63,35 +83,65 @@ pub(crate) fn parse_page(html: &str) -> ParsedPage {
         .or_insert_with(|| "0".to_owned());
 
     let html_title = strip(&capture(html, r"(?is)<title[^>]*>(.*?)</title>"));
-    let title = first_non_empty(&[strip(&div_inner_by_class(html, "user-title")), html_title]);
-    let publisher = strip(&div_inner_by_class(html, "user-name"))
-        .split("的分享文件")
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    let avatar_url = capture(
-        html,
-        r#"(?is)class=['\"](?:user-ico-img|passwddiv-userico-img)['\"][^>]*style=['\"][^'\"]*background\s*:\s*url\(([^)]+)\)"#,
-    )
-    .replace("\\/", "/")
-    .trim_matches(['\'', '"'])
-    .to_owned();
-    let description = strip(&div_inner_by_class(html, "user-radio"));
-    let save_url = capture(
-        html,
-        r#"(?is)<div[^>]+id=['\"]save['\"][^>]*>\s*<a[^>]+href=['\"]([^'\"]+)"#,
-    );
+    let title = clean_share_title(&first_non_empty(&[
+        strip(&div_inner_by_class(html, "user-title")),
+        strip(&div_inner_by_class(html, "folder-title")),
+        strip(&div_inner_by_id(html, "filenajax")),
+        strip(&capture(
+            html,
+            r#"(?is)<meta[^>]+(?:property|name)=['\"](?:og:title|twitter:title)['\"][^>]+content=['\"]([^'\"]+)"#,
+        )),
+        html_title,
+    ]));
+    let publisher = clean_share_publisher(&first_non_empty(&[
+        strip(&div_inner_by_class(html, "user-name")),
+        strip(&capture(
+            html,
+            r#"(?is)class=['\"][^'\"]*passwddiv-user[^'\"]*['\"][^>]*>.*?<span[^>]*>(.*?)</span>"#,
+        )),
+        strip(&capture(
+            html,
+            r#"(?is)<meta[^>]+name=['\"]author['\"][^>]+content=['\"]([^'\"]+)"#,
+        )),
+        // Real user block fallback for templates whose name is not a
+        // `user-name` element (for example `user-info` around a bare span).
+        user_block_publisher(html),
+    ]));
+    let avatar_url = publisher_avatar_url(html);
+    let description = clean_share_description(&first_non_empty(&[
+        description_block(&div_inner_by_class(html, "user-radio"), base_url),
+        description_block(&div_inner_by_class(html, "infos"), base_url),
+        description_block(&div_inner_by_class(html, "folder-des"), base_url),
+        description_block(&div_inner_by_class(html, "user-des"), base_url),
+        description_block(&div_inner_by_class(html, "share-description"), base_url),
+        description_block(&div_inner_by_class(html, "file-des"), base_url),
+        description_text(&div_inner_by_id(html, "info")),
+        description_text(&capture(
+            html,
+            r#"(?is)<meta[^>]+(?:name|property)=['\"](?:description|og:description|twitter:description)['\"][^>]+content=['\"]([^'\"]*)"#,
+        )),
+    ]));
+    let save_url = first_non_empty(&[
+        capture(
+            html,
+            r#"(?is)<div[^>]+id=['\"]save['\"][^>]*>\s*<a[^>]+href=['\"]([^'\"]+)"#,
+        ),
+        capture(
+            html,
+            r#"(?is)<a[^>]+href=['\"](https://api[.]ilanzou[.]com/unproved/pd/url[^'\"]*)"#,
+        ),
+    ]);
     let folder_endpoint = capture(
         html,
-        r#"url\s*:\s*['\"]([^'\"]*foldermoreajax\.php\?file=\d+[^'\"]*)['\"]"#,
+        r#"url\s*[:=]\s*['\"]([^'\"]*foldermoreajax\.php\?file=\d+[^'\"]*)['\"]"#,
     );
     let search_endpoint = capture(
         html,
-        r#"url\s*:\s*['\"]([^'\"]*/search/s\.php\?file=\d+[^'\"]*)['\"]"#,
+        r#"url\s*[:=]\s*['\"]([^'\"]*/search/s\.php\?file=\d+[^'\"]*)['\"]"#,
     );
     let search_sign = capture(html, r#"['\"]sign['\"]\s*:\s*['\"]([^'\"]+)['\"]"#);
 
+    let empty_hint = directory_empty_hint(html, !listing_endpoint.is_empty());
     ParsedPage {
         title,
         publisher,
@@ -107,6 +157,7 @@ pub(crate) fn parse_page(html: &str) -> ParsedPage {
         static_folders: parse_static_folders(html),
         template,
         cancelled: is_cancelled_share_with_template(html, template),
+        empty_hint,
     }
 }
 
@@ -155,22 +206,105 @@ fn is_cancelled_share_with_template(html: &str, template: PageTemplate) -> bool 
     ]
     .iter()
     .any(|marker| compact.contains(marker))
+        || compact.contains("来晚") && compact.contains("取消分享")
 }
 
-pub(crate) fn parse_file_description(html: &str) -> String {
-    let mut value = first_non_empty(&[
-        strip(&div_inner_by_class(html, "appdes")),
-        strip(&div_inner_by_class(html, "file-des")),
-        strip(&div_inner_by_class(html, "n_file_info")),
-        strip(&capture(
-            html,
-            r#"(?is)<meta[^>]+name=['\"]description['\"][^>]+content=['\"]([^'\"]*)"#,
-        )),
-    ]);
-    if let Ok(prefix) = Regex::new(r"^(?:文件)?(?:描述|简介)\s*[：:]\s*") {
-        value = prefix.replace(&value, "").trim().to_owned();
+/// Aliyun WAF / slider shells are verification requests, not unparsable share pages.
+///
+/// Mirrors the Android `isWafChallengePage` marker set. The ACW `arg1` auto-solve still runs
+/// first inside the transport, so a page that reaches this check is a genuine user challenge.
+pub(crate) fn is_verification_challenge(html: &str) -> bool {
+    let lowercase = html.to_ascii_lowercase();
+    const MARKERS: [&str; 8] = [
+        "aliyun_waf",
+        "http_auto_ratelimit",
+        "acw_sc__v2",
+        "captchav2",
+        "请完成以下操作，验证您是真人",
+        "verify that you are a real person",
+        "nc_1_n1z",
+        "nocaptcha",
+    ];
+    if MARKERS.iter().any(|marker| lowercase.contains(marker)) {
+        return true;
     }
-    if value == "蓝奏云" || value.starts_with("文件大小：") || value.starts_with("大小：")
+    lowercase.contains("slider")
+        && ["captcha", "waf", "verify"]
+            .iter()
+            .any(|marker| lowercase.contains(marker))
+}
+
+/// Shared `verification_required` error carrying the page the user must open.
+pub(crate) fn verification_required_error(url: &str) -> CoreError {
+    CoreError::new("verification_required", "需要完成滑动验证", false)
+        .with_details(json!({ "url": url }))
+}
+
+fn directory_empty_hint(html: &str, has_listing_endpoint: bool) -> bool {
+    if !has_listing_endpoint {
+        return false;
+    }
+    let without_scripts = Regex::new(r"(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>")
+        .map(|regex| regex.replace_all(html, " ").into_owned())
+        .unwrap_or_else(|_| html.to_owned());
+    let visible = strip(&without_scripts).to_ascii_lowercase();
+    let compact = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    [
+        "没有了",
+        "没有更多文件",
+        "没有更多内容",
+        "暂无文件",
+        "暂无内容",
+        "无更多文件",
+        "no files",
+        "no more files",
+        "empty",
+    ]
+    .into_iter()
+    .any(|marker| compact.contains(marker))
+}
+
+fn hidden_directory_file_id(html: &str) -> String {
+    capture(html, r"(?is)>\s*folder([0-9]{2,})ufolder[0-9A-Za-z_-]*ip")
+}
+
+pub(crate) fn parse_file_description(html: &str, base_url: &Url) -> String {
+    let mut value = first_non_empty(&[
+        description_block(&div_inner_by_class(html, "appdes"), base_url),
+        description_block(&div_inner_by_class(html, "file-des"), base_url),
+        description_block(&div_inner_by_class(html, "n_box_des"), base_url),
+        description_block(&div_inner_by_class(html, "n_file_info"), base_url),
+        description_block(&div_inner_by_class(html, "fileinfo"), base_url),
+    ]);
+    if value.is_empty() {
+        let legacy =
+            Regex::new(r"(?is)文件描述\s*[:：]\s*</span\s*>\s*(?:<br\s*/?>\s*)+(.*?)</td\s*>")
+                .unwrap();
+        if let Some(block) = legacy.captures(html).and_then(|captures| captures.get(1)) {
+            value = description_block(block.as_str(), base_url);
+        }
+    }
+    if value.is_empty() {
+        value = description_text(&div_inner_by_id(html, "info"));
+    }
+    if value.is_empty() {
+        value = description_text(&capture(
+            html,
+            r#"(?is)<meta[^>]+(?:name|property)=['\"](?:description|og:description|twitter:description)['\"][^>]+content=['\"]([^'\"]*)"#,
+        ));
+    }
+    let value = Regex::new(r"^(?:文件)?(?:描述|简介)\s*[:：]\s*")
+        .unwrap()
+        .replace(&value, "")
+        .trim()
+        .to_owned();
+    if value == "蓝奏云"
+        || Regex::new(r"^(?:文件)?大小\s*[:：]")
+            .unwrap()
+            .is_match(&value)
+        || Regex::new(r"(?is)文件大小\s*[:：].*上传时间")
+            .unwrap()
+            .is_match(&value)
     {
         String::new()
     } else {
@@ -178,12 +312,62 @@ pub(crate) fn parse_file_description(html: &str) -> String {
     }
 }
 
+fn description_block(block: &str, base_url: &Url) -> String {
+    if block.is_empty() {
+        return String::new();
+    }
+    let anchors = Regex::new(r"(?is)<a\b[^>]*>.*?</a\s*>").unwrap();
+    let selector = Selector::parse("a").unwrap();
+    let mut rendered = String::new();
+    let mut cursor = 0;
+    for link in anchors.find_iter(block) {
+        rendered.push_str(&description_text(&block[cursor..link.start()]));
+        let fragment = Html::parse_fragment(link.as_str());
+        if let Some(anchor) = fragment.select(&selector).next() {
+            let label = description_text(&anchor.inner_html()).trim().to_owned();
+            let href = anchor.value().attr("href").unwrap_or("").trim();
+            let target = if href.is_empty() || href.starts_with('#') {
+                String::new()
+            } else {
+                base_url
+                    .join(href)
+                    .ok()
+                    .filter(|url| matches!(url.scheme(), "http" | "https"))
+                    .map(|url| url.to_string())
+                    .unwrap_or_default()
+            };
+            if target.is_empty() || label.contains(&target) {
+                rendered.push_str(&label);
+            } else if label.is_empty() {
+                rendered.push_str(&target);
+            } else {
+                rendered.push_str(&label);
+                rendered.push(' ');
+                rendered.push_str(&target);
+            }
+        }
+        cursor = link.end();
+    }
+    rendered.push_str(&description_text(&block[cursor..]));
+    rendered.trim().to_owned()
+}
+
+fn description_text(fragment: &str) -> String {
+    let breaks = Regex::new(r"(?is)<br\s*/?>")
+        .unwrap()
+        .replace_all(fragment, "\n");
+    Html::parse_fragment(&breaks)
+        .root_element()
+        .text()
+        .collect::<String>()
+}
+
 /// Detects and parses a public single-file share by its rendered contract.
 ///
 /// `/s/...` is also used by directory shares, so path-based classification is
 /// incorrect. Keep this aligned with the content markers used by LanzouPlus:
 /// download transfer links, the mobile iframe, or a current file layout.
-pub(crate) fn parse_single_file_page(html: &str) -> Option<ParsedSingleFile> {
+pub(crate) fn parse_single_file_page(html: &str, base_url: &Url) -> Option<ParsedSingleFile> {
     if html.trim().is_empty()
         || Regex::new(r"(?i)filemoreajax\.php")
             .ok()
@@ -271,7 +455,7 @@ pub(crate) fn parse_single_file_page(html: &str) -> Option<ParsedSingleFile> {
         icon_url,
         size,
         time,
-        description: parse_file_description(html),
+        description: parse_file_description(html, base_url),
     })
 }
 
@@ -322,6 +506,155 @@ fn div_inner_by_id(html: &str, id: &str) -> String {
         return String::new();
     };
     balanced_div_inner(html, opening.end())
+}
+
+fn clean_share_title(value: &str) -> String {
+    let value = value.trim();
+    Regex::new(r"(?i)\s*[-_|]\s*(?:蓝奏云|lanzou)\s*$")
+        .map(|regex| regex.replace(value, "").trim().to_owned())
+        .unwrap_or_else(|_| value.to_owned())
+}
+
+fn clean_share_publisher(value: &str) -> String {
+    let without_suffix = Regex::new(r"(?:的)?分享文件.*$")
+        .map(|regex| regex.replace(value.trim(), "").into_owned())
+        .unwrap_or_else(|_| value.trim().to_owned());
+    without_suffix.trim_start_matches("获取").trim().to_owned()
+}
+
+/// Publisher avatars must come from a real user/avatar element. Software icons,
+/// side-wide favicons and `.ico` file icons are never a person, so they are
+/// dropped instead of being shown as the publisher's face.
+fn sanitize_publisher_avatar(value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+    let lowercase = value.to_ascii_lowercase();
+    if lowercase.contains("favicon")
+        || lowercase.ends_with(".ico")
+        || lowercase.contains("/image/ico/")
+        || lowercase.contains("/assets/images/type/")
+    {
+        return String::new();
+    }
+    value.to_owned()
+}
+
+/// Resolves the publisher avatar only from a real user/avatar context.
+///
+/// Mirrors the current Java `sharePageAvatar` source order (user-ico background,
+/// user-ico image, nested `user-ico`/`passwddiv-userico`, user-avatar CSS rule,
+/// `userIco` JS value). Software icon classes (`appico`, `file-ico`, generic
+/// `ico`) and page-level `og:image`/favicon are deliberately excluded: they are
+/// the software or the site, never the person who shared it.
+fn publisher_avatar_url(html: &str) -> String {
+    let candidates = [
+        // User avatar background declared inline on a real avatar element.
+        r#"(?is)class=['\"][^'\"]*(?:user-ico-img|passwddiv-userico-img|user-avatar|user-photo)[^'\"]*['\"][^>]*style=['\"][^'\"]*background(?:-image)?\s*:\s*url\(\s*['\"]?([^)'\"\s]+)"#,
+        // Avatar <img> whose own class names it as a user avatar.
+        r#"(?is)<img[^>]+class=['\"][^'\"]*(?:user-ico|user-img|userpic|user-photo|user-avatar|user-face)[^'\"]*['\"][^>]+(?:src|data-src|data-original|data-lazy-src)=['\"]([^'\"]+)"#,
+        // Same, with the class after the source attribute.
+        r#"(?is)<img[^>]+(?:src|data-src|data-original|data-lazy-src)=['\"]([^'\"]+)['\"][^>]+class=['\"][^'\"]*(?:user-ico|user-img|userpic|user-photo|user-avatar|user-face)[^'\"]*['\"]"#,
+        // Avatar <img> named by alt/title wording instead of a class. Written
+        // without lookahead so the Rust regex engine can actually compile it.
+        r#"(?is)<img[^>]+(?:src|data-src|data-original|data-lazy-src)=['\"]([^'\"]+)[^>]*(?:alt|title)=['\"][^'\"]*(?:头像|发布者|user|avatar|face)[^'\"]*['\"]"#,
+        r#"(?is)<img[^>]+(?:alt|title)=['\"][^'\"]*(?:头像|发布者|user|avatar|face)[^'\"]*['\"][^>]*(?:src|data-src|data-original|data-lazy-src)=['\"]([^'\"]+)"#,
+        // Stylesheet rule whose class is a user avatar identity. The class list
+        // is anchored on `user`/`avatar`/`face`; generic `ico`/file-icon classes
+        // are never read as a person.
+        r#"(?is)(?:\.|#)[A-Za-z0-9_-]*(?:user-ico-img|passwddiv-userico-img|user-avatar|user-photo|userpic|user-face|avatar-face)[A-Za-z0-9_-]*\s*\{[^}]*background(?:-image)?\s*:\s*url\(\s*['\"]?([^)'\"\s]+)"#,
+        r#"(?is)(?:\.|#)(?:avatar|face)[A-Za-z0-9_-]*\s*\{[^}]*background(?:-image)?\s*:\s*url\(\s*['\"]?([^)'\"\s]+)"#,
+        // Scripted avatar assignment used by the current templates. Mirrors the
+        // Java `userIco|userAvatar|userFace` set only, so a generic rename of a
+        // software field can never be read as the publisher's avatar.
+        r#"(?is)user(?:_?ico|_?avatar|_?face)\s*[:=]\s*['\"]([^'\"]+)['\"]"#,
+    ];
+    for pattern in candidates {
+        let raw = capture(html, pattern).replace("\\/", "/");
+        let raw = raw.trim_matches(['\'', '"']);
+        let avatar = sanitize_publisher_avatar(raw);
+        if !avatar.is_empty() {
+            return avatar;
+        }
+    }
+    let avatar = user_block_avatar_url(html);
+    sanitize_publisher_avatar(avatar.trim_matches(['\'', '"']))
+}
+
+/// Resolves an avatar `<img>` that lives *inside* a real user/avatar block.
+///
+/// Uses the DOM so the lookup stays in the element's own subtree. A regex
+/// `.*?` would happily run past the closed `</div>` and grab an unrelated
+/// software `<img>`, which is exactly the publishing bug this guards against.
+fn user_block_avatar_url(html: &str) -> String {
+    let Ok(block_selector) = Selector::parse(
+        "div[class*='user-ico'], div[class*='passwddiv-userico'], div[class*='user-info'], \
+         div[class*='user-avatar'], div[class*='user-face'], span[class*='user-ico'], \
+         span[class*='passwddiv-userico'], span[class*='user-info'], span[class*='user-avatar'], \
+         section[class*='user-info'], section[class*='user-avatar']",
+    ) else {
+        return String::new();
+    };
+    let Ok(image_selector) = Selector::parse("img") else {
+        return String::new();
+    };
+    let document = Html::parse_document(html);
+    for block in document.select(&block_selector) {
+        for image in block.select(&image_selector) {
+            for key in ["src", "data-src", "data-original", "data-lazy-src"] {
+                if let Some(value) = image.value().attr(key) {
+                    let value = unescape(value).replace("\\/", "/");
+                    let value = value.trim().trim_matches(['\'', '"']).to_owned();
+                    if !value.is_empty() {
+                        return value;
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// Resolves the publisher name from a real user block.
+///
+/// The name element is not fixed across templates: the current one wraps the
+/// author in `user-name`, an older one wraps it in `user-info` or
+/// `passwddiv-user`. Reads the block's own text through the DOM, so a following
+/// software title can never be mistaken for the author, and strips the
+/// `的分享文件`-style suffix the same way the named element path does.
+fn user_block_publisher(html: &str) -> String {
+    let Ok(block_selector) = Selector::parse(
+        "div[class*='user-info'], div[class*='passwddiv-user'], span[class*='user-info'], \
+         section[class*='user-info'], div[class*='user-name'], span[class*='user-name']",
+    ) else {
+        return String::new();
+    };
+    let document = Html::parse_document(html);
+    for block in document.select(&block_selector) {
+        let text = block.text().collect::<Vec<_>>().join(" ");
+        let cleaned = clean_share_publisher(&strip(&text));
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    String::new()
+}
+
+fn clean_share_description(value: &str) -> String {
+    let mut value = value.trim().to_owned();
+    if let Ok(prefix) = Regex::new(r"^(?:文件|目录)?(?:描述|简介)\s*[：:]\s*") {
+        value = prefix.replace(&value, "").trim().to_owned();
+    }
+    let size_only =
+        Regex::new(r"(?s)^(?:文件)?大小\s*[：:].*").is_ok_and(|regex| regex.is_match(&value));
+    let size_and_time = Regex::new(r"(?is).*文件大小\s*[:：].*上传时间.*")
+        .is_ok_and(|regex| regex.is_match(&value));
+    if value == "蓝奏云" || size_only || size_and_time {
+        String::new()
+    } else {
+        value
+    }
 }
 
 fn parse_static_folders(html: &str) -> Vec<StaticFolder> {
@@ -445,6 +778,40 @@ fn unescape(value: &str) -> String {
 mod tests {
     use super::*;
 
+    fn test_page_url() -> Url {
+        Url::parse("https://relay.example.net/s/folder").unwrap()
+    }
+
+    #[test]
+    fn test_parse_page_description_keeps_directory_links_after_redirect() {
+        let base = Url::parse("https://relay.example.net/redirect/deep/folder").unwrap();
+        for class in [
+            "user-radio",
+            "infos",
+            "folder-des",
+            "user-des",
+            "share-description",
+            "file-des",
+        ] {
+            let html = format!(
+                r#"<div class="{class}">目录简介：工具&amp;配置<br><a href="../docs/readme?x=1&amp;y=2">使用指南</a></div>
+                <div id="info">次选<a href="/save">保存</a></div>
+                <meta name="description" content="元数据">"#
+            );
+            let page = parse_page(&html, &base);
+            assert_eq!(
+                page.description,
+                "工具&配置\n使用指南 https://relay.example.net/redirect/docs/readme?x=1&y=2",
+                "container: {class}"
+            );
+        }
+        let fallback = parse_page(
+            r#"<div id="info">备用<a href="/save">可见字</a></div>"#,
+            &base,
+        );
+        assert_eq!(fallback.description, "备用可见字");
+    }
+
     #[test]
     fn test_parse_page_reads_metadata_endpoints_and_form() {
         let html = r#"
@@ -455,7 +822,7 @@ mod tests {
         <script>var token='abc'; var pwd; url:'/filemoreajax.php?file=9';
         const folder={url:'/foldermoreajax.php?file=9'};
         const search={url:'/search/s.php?file=9','sign':'sig','t':token,'uid':'7'};</script>"#;
-        let page = parse_page(html);
+        let page = parse_page(html, &test_page_url());
         assert_eq!(page.title, "软件库合集");
         assert_eq!(page.publisher, "发布者");
         assert_eq!(page.description, "第一行\n第二行");
@@ -465,23 +832,283 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_page_uid_directory_endpoint_form() {
+        for (uid, explicit_lx, expected_lx) in
+            [("123456", "", "1"), ("abc_123-Z", "'lx':'4',", "4")]
+        {
+            let endpoint = format!("/filemoreajax.php?uid={uid}");
+            let html = format!("<script>url:'{endpoint}',data:{{{explicit_lx}}}</script>");
+            let page = parse_page(&html, &test_page_url());
+            assert_eq!(page.listing_endpoint, endpoint);
+            assert_eq!(page.form.get("uid").map(String::as_str), Some(uid));
+            assert_eq!(page.form.get("fid").map(String::as_str), Some("1"));
+            assert_eq!(page.form.get("lx").map(String::as_str), Some(expected_lx));
+        }
+    }
+
+    #[test]
+    fn test_parse_page_reads_classic_metadata_fallbacks_without_listing_work() {
+        let html = r#"
+        <title>标题回退 - 蓝奏云</title>
+        <div class="folder-title">经典软件库_蓝奏云</div>
+        <div class="passwddiv-user"><span>经典发布者的分享文件</span></div>
+        <meta property="og:image" content="https://image.dmpdmp.com/image/ico/classic.png">
+        <div class="folder-des">文件简介：经典页说明</div>
+        <a href="https://api.ilanzou.com/unproved/pd/url?id=1">保存</a>
+        "#;
+        let page = parse_page(html, &test_page_url());
+        assert_eq!(page.title, "经典软件库");
+        assert_eq!(page.publisher, "经典发布者");
+        // og:image points at a software ico, never at the publisher's avatar.
+        assert_eq!(page.avatar_url, "");
+        assert_eq!(page.description, "经典页说明");
+        assert!(page
+            .save_url
+            .starts_with("https://api.ilanzou.com/unproved/pd/url"));
+    }
+
+    #[test]
+    fn test_parse_page_keeps_real_user_avatar_from_user_ico_block() {
+        let html = r#"
+        <div class="user-top">
+        <div class="user-ico">
+        <div class="user-ico-img" style="background:url(https://image.dmpdmp.com/image/userimg/202508/16/4338868-43.jpg?x-oss-process=image/auto-orient,1/resize,m_fill,w_100,h_100/format,png);background-size:100%;"></div>
+        <div class="user-ico-div"><div class="user-ico-div-1"></div></div>
+        </div>
+        <div class="user-name">nekobyran<span class="user-name-txt">分享文件</span></div>
+        </div>
+        <div class="appico" style="background:url(https://image.dmpdmp.com/image/ico/2026/02/25/275835558-17.png);background-size:100%;"></div>
+        "#;
+        let page = parse_page(html, &test_page_url());
+        assert_eq!(page.publisher, "nekobyran");
+        assert_eq!(
+            page.avatar_url,
+            "https://image.dmpdmp.com/image/userimg/202508/16/4338868-43.jpg?x-oss-process=image/auto-orient,1/resize,m_fill,w_100,h_100/format,png"
+        );
+    }
+
+    #[test]
+    fn test_parse_page_keeps_real_user_avatar_from_passwddiv_userico_block() {
+        let html = r#"
+        <div class="passwddiv-userico"><div class="passwddiv-userico-img" style="background:url(https://image.dmpdmp.com/image/userimg/202501/27/212901-67.jpg?x-oss-process=image/auto-orient,1/resize,m_fill,w_100,h_100/format,png);background-size:100%;"></div></div>
+        <div class="passwddiv-user">获取<span>nekobyran</span>的文件</div>
+        "#;
+        let page = parse_page(html, &test_page_url());
+        assert_eq!(page.publisher, "nekobyran");
+        assert_eq!(
+            page.avatar_url,
+            "https://image.dmpdmp.com/image/userimg/202501/27/212901-67.jpg?x-oss-process=image/auto-orient,1/resize,m_fill,w_100,h_100/format,png"
+        );
+    }
+
+    #[test]
+    fn test_parse_page_never_uses_software_icon_or_favicon_as_publisher_avatar() {
+        // Software icon only: the page-level og:image is the app icon, and the
+        // visible appico element is the software, not the publisher.
+        let software_only = r#"
+        <meta property="og:image" content="https://image.dmpdmp.com/image/ico/2026/02/25/275835558-17.png">
+        <link rel="shortcut icon" href="https://images.bakstotre.com/assets/favicon.ico">
+        <div class="appico" style="background:url(https://image.dmpdmp.com/image/ico/2026/02/25/275835558-17.png);background-size:100%;"></div>
+        <div class="appname">软件库优化版.apk</div>
+        "#;
+        let page = parse_page(software_only, &test_page_url());
+        assert_eq!(page.avatar_url, "");
+
+        // CSS icon decoy: generic `ico` / `file-ico` rules must not be read as
+        // an avatar even though they carry a background url.
+        let css_decoy = r#"
+        <style>.ico{background:url(https://image.dmpdmp.com/image/ico/favicon-decoy.ico);}
+        .file-ico{background:url(https://image.dmpdmp.com/image/ico/soft.png);}
+        .avatar{background:url(https://image.dmpdmp.com/image/ico/soft-avatar-decoy.png);}
+        .n_file_ico{background:url(https://image.dmpdmp.com/image/ico/soft2.png);}</style>
+        <div class="user-name">nekobyran</div>
+        "#;
+        let page = parse_page(css_decoy, &test_page_url());
+        assert_eq!(page.publisher, "nekobyran");
+        assert_eq!(page.avatar_url, "");
+    }
+
+    #[test]
+    fn test_parse_page_css_avatar_rule_ignores_file_icon_classes() {
+        // A file/app icon CSS rule must not win even when it comes first: only
+        // the explicit user avatar class is a person.
+        let html = r#"
+        <style>
+        .file-ico{background:url(https://image.dmpdmp.com/image/ico/soft.png);}
+        .user-avatar{background:url(https://image.dmpdmp.com/image/userimg/202508/16/4338868-43.jpg);}
+        </style>
+        <div class="user-name">nekobyran</div>
+        "#;
+        let page = parse_page(html, &test_page_url());
+        assert_eq!(page.publisher, "nekobyran");
+        assert_eq!(
+            page.avatar_url,
+            "https://image.dmpdmp.com/image/userimg/202508/16/4338868-43.jpg"
+        );
+    }
+
+    #[test]
+    fn test_parse_page_file_css_icon_without_avatar_stays_empty() {
+        let html = r#"
+        <style>.file-ico{background:url(https://image.dmpdmp.com/image/ico/soft.png);}</style>
+        <div class="appname">软件库优化版.apk</div>
+        <div class="user-name">nekobyran</div>
+        "#;
+        let page = parse_page(html, &test_page_url());
+        assert_eq!(page.publisher, "nekobyran");
+        assert_eq!(page.avatar_url, "");
+    }
+
+    #[test]
+    fn test_parse_page_user_info_block_img_must_be_inside_the_block() {
+        // The `user-info` block holds a name only. The software `<img>` after the
+        // closed block must never be borrowed as the publisher avatar.
+        let outside = r#"
+        <div class="user-info"><span>nekobyran</span></div>
+        <img src="https://cdn.example/software.png" class="appico">
+        "#;
+        let page = parse_page(outside, &test_page_url());
+        assert_eq!(page.publisher, "nekobyran");
+        assert_eq!(page.avatar_url, "");
+    }
+
+    #[test]
+    fn test_parse_page_user_info_block_reads_its_own_inner_img() {
+        let inside = r#"
+        <div class="user-info"><span>nekobyran</span>
+        <img src="https://image.dmpdmp.com/image/userimg/202508/16/4338868-43.jpg"></div>
+        "#;
+        let page = parse_page(inside, &test_page_url());
+        assert_eq!(page.publisher, "nekobyran");
+        assert_eq!(
+            page.avatar_url,
+            "https://image.dmpdmp.com/image/userimg/202508/16/4338868-43.jpg"
+        );
+    }
+
+    #[test]
+    fn test_parse_page_synthesizes_endpoint_from_hidden_folder_shell() {
+        let html = r#"<div class="off"></div><div style="display:none ">folder10575347ufolderb00hq039ahip171.115.15.44</div>"#;
+        let page = parse_page(html, &test_page_url());
+        assert_eq!(page.listing_endpoint, "/filemoreajax.php?file=10575347");
+        assert_eq!(page.fid, "10575347");
+        assert_eq!(page.form.get("ls").map(String::as_str), Some("1"));
+    }
+
+    #[test]
     fn test_parse_page_reads_nested_static_folders() {
         let html = r#"<div id="folder"><div class="mbx mbxfolder"><a href="/b2"><div class="filename">工具合集<div class="filesize">精选</div></div></a></div></div>"#;
-        let folders = parse_page(html).static_folders;
+        let folders = parse_page(html, &test_page_url()).static_folders;
         assert_eq!(folders.len(), 1);
         assert_eq!(folders[0].title, "工具合集");
         assert_eq!(folders[0].description, "精选");
     }
 
     #[test]
-    fn test_file_description_discards_size_only_metadata() {
+    fn test_parse_page_empty_hint_uses_visible_directory_message_only() {
+        let empty = parse_page(
+            r#"<script>var url='/filemoreajax.php?file=9';</script><div class="empty">暂无文件</div>"#,
+            &test_page_url(),
+        );
+        assert!(empty.empty_hint);
+
+        let script_only = parse_page(
+            r#"<script>var url='/filemoreajax.php?file=9'; var old='暂无文件';</script><div>正常目录</div>"#,
+            &test_page_url(),
+        );
+        assert!(!script_only.empty_hint);
+    }
+
+    #[test]
+    fn test_file_description_modern_priority_entities_and_visible_anchor_targets() {
+        let base = Url::parse("https://relay.example.net/redirected/deep/file").unwrap();
+        let html = r#"<div class="file-des">次选描述</div>
+        <div class="n_box_des">其他描述</div>
+        <div class="appdes">文件简介：使用&amp;配置<br><a href="../docs/guide?x=1&amp;y=2">手册&#x6307;南</a><br><a href="https://www.example.com/download">https://www.example.com/download</a></div>
+        <meta name="description" content="网页元数据">"#;
         assert_eq!(
-            parse_file_description(r#"<meta name="description" content="文件大小：1 M">"#),
+            parse_file_description(html, &base),
+            "使用&配置\n手册指南 https://relay.example.net/redirected/docs/guide?x=1&y=2\nhttps://www.example.com/download"
+        );
+        assert_eq!(
+            parse_single_file_page(
+                &format!(r#"<div id="filenajax">工具.apk</div>{html}"#),
+                &base
+            )
+            .unwrap()
+            .description,
+            parse_file_description(html, &base)
+        );
+        assert_eq!(
+            parse_file_description(
+                r#"<div class="appdes"><a href="/docs"><b>官</b><br>方</a></div>"#,
+                &base
+            ),
+            "官\n方 https://relay.example.net/docs"
+        );
+    }
+
+    #[test]
+    fn test_file_description_legacy_table_and_fallback_precedence() {
+        let base = Url::parse("https://relay.example.net/shares/final").unwrap();
+        let legacy = r#"<table><tr><td><span>文件描述：</span><br>第一行&#x4E2D;&#25991;<br/><a href="/readme?type=a&amp;lang=zh">查看文档</a></td></tr></table>"#;
+        let html = format!(
+            r#"{legacy}<div id="info">纯文本回退</div><meta name="description" content="网页元数据">"#
+        );
+        assert_eq!(
+            parse_file_description(&html, &base),
+            "第一行中文\n查看文档 https://relay.example.net/readme?type=a&lang=zh"
+        );
+        for class in ["file-des", "n_box_des", "n_file_info", "fileinfo"] {
+            let html = format!(
+                r#"<div class="{class}">容器介绍<br><a href="../help">帮助</a></div>{html}"#
+            );
+            assert_eq!(
+                parse_file_description(&html, &base),
+                "容器介绍\n帮助 https://relay.example.net/help",
+                "class: {class}"
+            );
+        }
+        assert_eq!(
+            parse_file_description(
+                r#"<div id="info">备用<a href="/should-not-leak">可见字</a></div><meta name="description" content="元数据">"#,
+                &base
+            ),
+            "备用可见字"
+        );
+        assert_eq!(
+            parse_file_description(
+                r#"<meta property="og:description" content="网页&amp;说明">"#,
+                &base
+            ),
+            "网页&说明"
+        );
+    }
+
+    #[test]
+    fn test_file_description_keeps_normal_prose_mentioning_size_and_upload_time() {
+        let base = Url::parse("https://relay.example.net/s/tool").unwrap();
+        let html = r#"<div class="appdes">说明中可查看文件大小和上传时间。</div>"#;
+        assert_eq!(
+            parse_file_description(html, &base),
+            "说明中可查看文件大小和上传时间。"
+        );
+    }
+
+    #[test]
+    fn test_file_description_discards_size_only_metadata() {
+        let base = Url::parse("https://www.example.com/s/file").unwrap();
+        assert_eq!(
+            parse_file_description(
+                r#"<meta name="description" content="文件大小：1 M">"#,
+                &base
+            ),
             ""
         );
         assert_eq!(
             parse_file_description(
-                r#"<div class="n_file_info">官网链接：https://example.com</div>"#
+                r#"<div class="n_file_info">官网链接：https://example.com</div>"#,
+                &base,
             ),
             "官网链接：https://example.com"
         );
@@ -514,6 +1141,7 @@ mod tests {
             "<main> 文件 已取消分享，无法访问 </main>"
         ));
         assert!(is_cancelled_share("<p>文件不存在或已删除</p>"));
+        assert!(is_cancelled_share("<p>来晚啦，该文件已经取消分享</p>"));
         assert!(!is_cancelled_share(
             "<script>url:'/filemoreajax.php?file=9'</script><p>旧提示：分享已取消</p>"
         ));
@@ -536,7 +1164,9 @@ mod tests {
             <time>2026-07-15</time>
         "#;
 
-        let file = parse_single_file_page(html).expect("current single-file page must parse");
+        let base = Url::parse("https://www.example.com/s/tool").unwrap();
+        let file =
+            parse_single_file_page(html, &base).expect("current single-file page must parse");
 
         assert_eq!(file.title, "工具新版.apk");
         assert_eq!(file.icon_url, "https://image.dmpdmp.com/image/ico/tool.png");
@@ -547,19 +1177,43 @@ mod tests {
 
     #[test]
     fn test_single_file_detection_is_content_based_not_s_path_based() {
+        let base = Url::parse("https://www.example.com/s/file").unwrap();
         assert!(parse_single_file_page(
-            r#"<title>应用.apk - Lanzou</title><meta name="description" content="文件大小：8 M">"#
+            r#"<title>应用.apk - Lanzou</title><meta name="description" content="文件大小：8 M">"#,
+            &base
         )
         .is_some());
         assert!(parse_single_file_page(
-            r#"<iframe src="/fn?abc"></iframe><div class="appname">应用.apk</div>"#
+            r#"<iframe src="/fn?abc"></iframe><div class="appname">应用.apk</div>"#,
+            &base
         )
         .is_some());
-        assert!(parse_single_file_page(r#"<div id="filenajax">应用.apk</div>"#).is_some());
+        assert!(parse_single_file_page(r#"<div id="filenajax">应用.apk</div>"#, &base).is_some());
         assert!(parse_single_file_page(
-            r#"<title>目录 - 蓝奏云</title><script>url:'/filemoreajax.php?file=9'</script><a id="downurl" href="/tp/demo">下载</a>"#
+            r#"<title>目录 - 蓝奏云</title><script>url:'/filemoreajax.php?file=9'</script><a id="downurl" href="/tp/demo">下载</a>"#,
+            &base
         )
         .is_none());
-        assert!(parse_single_file_page("<html>普通页面</html>").is_none());
+        assert!(parse_single_file_page("<html>普通页面</html>", &base).is_none());
+    }
+
+    #[test]
+    fn test_verification_challenge_covers_waf_slider_and_real_share_pages() {
+        for shell in [
+            r#"<div id="aliyun_waf"><p>请完成以下操作，验证您是真人</p></div>"#,
+            r#"<html><body class="nc_1_n1z">slider</body></html>"#,
+            r#"<script>document.cookie='acw_sc__v2=1';</script>"#,
+            r#"<div id="nocaptcha"></div>"#,
+            r#"<p>Please verify that you are a real person to continue</p>"#,
+            r#"<script>window._http_auto_ratelimit=1;</script>"#,
+        ] {
+            assert!(is_verification_challenge(shell), "missed: {shell}");
+        }
+        for share in [
+            r#"<title>工具.apk - 蓝奏云</title><script>var ajaxdata='sig';</script>"#,
+            r#"<script>url:'/filemoreajax.php?file=9';var slider='none';</script>"#,
+        ] {
+            assert!(!is_verification_challenge(share), "false positive: {share}");
+        }
     }
 }

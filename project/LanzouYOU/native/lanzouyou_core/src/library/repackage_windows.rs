@@ -20,6 +20,7 @@ use super::{
 
 const PLACEHOLDER_EXE: &str = "lanzou_library_shell.exe";
 const RUNTIME_PATH: &str = "data/flutter_assets/assets/runtime/library.json";
+const SEED_PATH: &str = "data/flutter_assets/assets/runtime/catalog_seed.json";
 const LOGO_PATH: &str = "data/flutter_assets/assets/runtime/logo.png";
 
 #[derive(Deserialize)]
@@ -28,6 +29,7 @@ pub(crate) struct WindowsRepackageRequest {
     pub(crate) template_path: String,
     pub(crate) output_path: String,
     pub(crate) runtime_config: Value,
+    pub(crate) seed_path: String,
     #[serde(default)]
     pub(crate) icon_path: Option<String>,
 }
@@ -48,6 +50,8 @@ pub(crate) fn repackage_windows(
     ensure_distinct(&template, &output)?;
     let identity = validate_runtime(&request.runtime_config)?;
     let runtime_json = canonical_runtime_json(&request.runtime_config)?;
+    let seed =
+        crate::library::validate_catalog_seed_file(std::path::Path::new(&request.seed_path))?;
     let exe_name = format!("{}.exe", identity.windows_exe_name);
     let temp = temp_sibling(&output, "windows")?;
 
@@ -62,6 +66,7 @@ pub(crate) fn repackage_windows(
             return Err(CoreError::invalid("Windows 壳模板已存在目标 exe 同名条目"));
         }
         entry_mut(&mut entries, RUNTIME_PATH)?.data = runtime_json;
+        entry_mut(&mut entries, SEED_PATH)?.data = seed.clone();
 
         let icon_path = request
             .icon_path
@@ -81,7 +86,7 @@ pub(crate) fn repackage_windows(
         )?;
         executable.name = exe_name.clone();
         write_archive(&temp, &entries, false)?;
-        verify_windows_payload(&temp, &request.runtime_config, &identity, &exe_name)?;
+        verify_windows_payload(&temp, &request.runtime_config, &identity, &exe_name, &seed)?;
         let bytes = fs::metadata(&temp).map_err(CoreError::io)?.len();
         commit_file(&temp, &output)?;
         let archive_path = response_output_path(&output)?;
@@ -98,7 +103,7 @@ pub(crate) fn repackage_windows(
 }
 
 fn validate_windows_layout(entries: &[ArchiveEntry]) -> CoreResult<()> {
-    for name in [PLACEHOLDER_EXE, RUNTIME_PATH, LOGO_PATH] {
+    for name in [PLACEHOLDER_EXE, RUNTIME_PATH, LOGO_PATH, SEED_PATH] {
         if !entries
             .iter()
             .any(|entry| entry.name == name && !entry.is_dir)
@@ -245,6 +250,7 @@ fn verify_windows_payload(
     runtime: &Value,
     identity: &RuntimeIdentity,
     exe_name: &str,
+    seed: &[u8],
 ) -> CoreResult<()> {
     let mut entries = read_archive(path)?;
     if entries.iter().any(|entry| {
@@ -257,6 +263,9 @@ fn verify_windows_payload(
         .map_err(|_| CoreError::parse("Windows 运行时配置读回失败"))?;
     if &actual != runtime {
         return Err(CoreError::parse("Windows 运行时配置读回不一致"));
+    }
+    if entry_mut(&mut entries, SEED_PATH)?.data != seed {
+        return Err(CoreError::parse("目录种子读回不一致"));
     }
     let executable = entries
         .iter()
@@ -274,9 +283,13 @@ mod tests {
 
     use super::*;
 
+    fn seed_file(path: &Path) {
+        fs::write(path, br#"{"version":1,"selectedRootIds":["fixture"],"recommendedRootIds":[],"rules":{"version":2,"sources":[{"v":2,"id":"fixture","kind":0,"title":"Fixture","url":"https://www.lanzoux.com/bfixture","password":"fixture-code","searchable":true}]},"builtinRootIds":[],"categories":[],"nodeLabels":[],"repositories":[]}"#).unwrap();
+    }
+
     fn runtime() -> Value {
         serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "identity": {
                 "projectId": "offline_library",
                 "displayName": "离线软件库",
@@ -292,14 +305,8 @@ mod tests {
                 "logoAsset": "assets/runtime/logo.png",
                 "themeMode": "system"
             },
-            "sources": [{
-                "sourceId": "source-1",
-                "title": "软件库",
-                "shareUrl": "https://www.lanzouw.com/b123",
-                "password": "",
-                "searchable": true,
-                "recommended": true
-            }],
+            "home": {"visible":true,"splashImage":"","splashText":"","carouselImages":[],"announcementUrl":"","webPages":[]},
+            "catalogSeedAsset": "assets/runtime/catalog_seed.json",
             "features": {
                 "browse": true,
                 "search": true,
@@ -342,6 +349,8 @@ mod tests {
     #[test]
     fn test_windows_zip_roundtrip_rewrites_config_exe_and_version() {
         let temp = tempdir().unwrap();
+        let seed = temp.path().join("catalog_seed.json");
+        seed_file(&seed);
         let template = temp.path().join("template.zip");
         let output = temp.path().join("output.zip");
         let mut writer = ZipWriter::new(File::create(&template).unwrap());
@@ -352,20 +361,30 @@ mod tests {
             .unwrap();
         writer.start_file(RUNTIME_PATH, options).unwrap();
         writer.write_all(b"{}").unwrap();
+        writer.start_file(SEED_PATH, options).unwrap();
+        writer.write_all(b"{}").unwrap();
         writer.start_file(LOGO_PATH, options).unwrap();
         writer.write_all(b"logo").unwrap();
         writer.finish().unwrap();
+        let mut missing_seed = read_archive(&template).unwrap();
+        missing_seed.retain(|entry| entry.name != SEED_PATH);
+        assert!(validate_windows_layout(&missing_seed).is_err());
 
         let result = repackage_windows(WindowsRepackageRequest {
             template_path: template.to_string_lossy().into_owned(),
             output_path: output.to_string_lossy().into_owned(),
             runtime_config: runtime(),
+            seed_path: seed.to_string_lossy().into_owned(),
             icon_path: None,
         })
         .unwrap();
         assert_eq!(result.exe_name, "offline-library.exe");
         assert_eq!(result.bytes, fs::metadata(&output).unwrap().len());
         let mut archive = ZipArchive::new(File::open(output).unwrap()).unwrap();
+        let mut seed_bytes = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name(SEED_PATH).unwrap(), &mut seed_bytes)
+            .unwrap();
+        assert_eq!(seed_bytes, fs::read(&seed).unwrap());
         assert!(archive.by_name(PLACEHOLDER_EXE).is_err());
         assert!(archive.by_name("offline-library.exe").is_ok());
     }
@@ -376,12 +395,19 @@ mod tests {
         let release = shell.join("build/windows/x64/runner/Release");
         let placeholder = release.join(PLACEHOLDER_EXE);
         let runtime_asset = release.join(RUNTIME_PATH.replace('/', "\\"));
+        let seed_asset = release.join(SEED_PATH.replace('/', "\\"));
         let logo = shell.join("assets/runtime/logo.png");
-        if !placeholder.is_file() || !runtime_asset.is_file() || !logo.is_file() {
+        if !placeholder.is_file()
+            || !runtime_asset.is_file()
+            || !seed_asset.is_file()
+            || !logo.is_file()
+        {
             return;
         }
 
         let temp = tempdir().unwrap();
+        let seed = temp.path().join("catalog_seed.json");
+        seed_file(&seed);
         let template = temp.path().join("real-shell-template.zip");
         let output = temp.path().join("real-shell-custom.zip");
         write_directory_zip(&release, &template);
@@ -389,6 +415,7 @@ mod tests {
             template_path: template.to_string_lossy().into_owned(),
             output_path: output.to_string_lossy().into_owned(),
             runtime_config: runtime(),
+            seed_path: seed.to_string_lossy().into_owned(),
             icon_path: Some(logo.to_string_lossy().into_owned()),
         })
         .unwrap();

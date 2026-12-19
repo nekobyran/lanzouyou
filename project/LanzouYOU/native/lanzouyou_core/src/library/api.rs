@@ -9,7 +9,10 @@ use crate::error::{CoreError, CoreResult};
 
 use super::{
     model::LibraryItem,
-    url::{normalize_public_share_url, safe_asset_url, virtual_folder_url, SecurityPolicy},
+    url::{
+        is_lanzou_host, normalize_public_share_url, safe_asset_url, virtual_folder_url,
+        SecurityPolicy,
+    },
 };
 
 static ICON_DATE: Lazy<Regex> = Lazy::new(|| {
@@ -217,6 +220,9 @@ fn item_from_value(value: &Value, context: &ItemContext) -> Option<LibraryItem> 
         ])),
         folder_id: String::new(),
         is_folder,
+        indexed: false,
+        categories: Vec::new(),
+        ..LibraryItem::default()
     })
 }
 
@@ -243,8 +249,8 @@ fn is_trusted_item_url(base: &Url, candidate: &Url, raw: &str) -> bool {
         && base.scheme() == "https"
         && candidate.scheme() == "https"
         && candidate.port().is_none()
-        && base.host_str().is_some_and(is_trusted_lanzou_host)
-        && candidate.host_str().is_some_and(is_trusted_lanzou_host)
+        && base.host_str().is_some_and(is_lanzou_host)
+        && candidate.host_str().is_some_and(is_lanzou_host)
 }
 
 fn has_explicit_authority_port(value: &str) -> bool {
@@ -263,36 +269,6 @@ fn raw_url_authority(value: &str) -> Option<&str> {
         .map(|(_, rest)| rest)
         .or_else(|| value.strip_prefix("//"));
     rest.and_then(|rest| rest.split(['/', '?', '#']).next())
-}
-
-fn is_trusted_lanzou_host(host: &str) -> bool {
-    ["lanzouw.com", "lanzoui.com"]
-        .into_iter()
-        .any(|root| is_host_or_subdomain(host, root))
-}
-
-fn is_host_or_subdomain(host: &str, root: &str) -> bool {
-    if !host.is_ascii() || host.ends_with('.') {
-        return false;
-    }
-    let host = host.to_ascii_lowercase();
-    if host == root {
-        return true;
-    }
-    host.strip_suffix(&format!(".{root}"))
-        .is_some_and(|prefix| {
-            !prefix.is_empty()
-                && prefix.split('.').all(|label| {
-                    !label.is_empty()
-                        && label.len() <= 63
-                        && !label.to_ascii_lowercase().starts_with("xn--")
-                        && !label.starts_with('-')
-                        && !label.ends_with('-')
-                        && label
-                            .bytes()
-                            .all(|value| value.is_ascii_alphanumeric() || value == b'-')
-                })
-        })
 }
 
 fn state(data: &Value) -> i64 {
@@ -401,7 +377,7 @@ mod tests {
         ItemContext {
             source_id: "source-one".to_owned(),
             source_title: "软件库".to_owned(),
-            base_origin: "https://www.lanzouw.com".to_owned(),
+            base_origin: "https://www.lanzoux.com".to_owned(),
         }
     }
 
@@ -464,7 +440,7 @@ mod tests {
 
     #[test]
     fn test_search_page_rejects_lookalike_lanzou_host() {
-        let raw = r#"{"zt":1,"item":[{"id":"https://www.lanzouw.com.evil.example/app","name_all":"伪装广告"}]}"#;
+        let raw = r#"{"zt":1,"item":[{"id":"https://www.lanzoux.com.evil.example/app","name_all":"伪装广告"}]}"#;
         let PageState::Items { items, .. } = parse_search_page(raw, &context()).unwrap() else {
             panic!("expected items state");
         };
@@ -474,7 +450,7 @@ mod tests {
 
     #[test]
     fn test_search_page_rejects_absolute_lanzou_url_with_credentials_or_explicit_port() {
-        let raw = r#"{"zt":1,"item":[{"id":"https://user@www.lanzouw.com/app","name_all":"凭据"},{"id":"https://www.lanzouw.com:443/app","name_all":"端口"},{"id":"https://蓝奏.lanzouw.com/app","name_all":"非 ASCII 主机"}]}"#;
+        let raw = r#"{"zt":1,"item":[{"id":"https://user@www.lanzouw.com/app","name_all":"凭据"},{"id":"https://www.lanzoux.com:443/app","name_all":"端口"},{"id":"https://蓝奏.lanzouw.com/app","name_all":"非 ASCII 主机"}]}"#;
         let PageState::Items { items, .. } = parse_search_page(raw, &context()).unwrap() else {
             panic!("expected items state");
         };
@@ -502,22 +478,22 @@ mod tests {
           {"fol_id":"five","name":"相对真实目录","href":"/b-href"}
         ]}"#;
         let PageState::Items { items, .. } =
-            parse_folder_page(raw, &context(), "https://www.lanzouw.com/b-root").unwrap()
+            parse_folder_page(raw, &context(), "https://www.lanzoux.com/b-root").unwrap()
         else {
             panic!("expected folder items");
         };
 
-        assert_eq!(items[0].url, "https://www.lanzouw.com/b-child");
+        assert_eq!(items[0].url, "https://mirror.lanzoui.com/b-child");
         assert_eq!(items[0].share_url, items[0].url);
         assert!(items[1]
             .url
-            .starts_with("https://www.lanzouw.com/b-root#lanzou-folder="));
+            .starts_with("https://www.lanzoux.com/b-root#lanzou-folder="));
         assert_eq!(items[1].share_url, items[1].url);
-        assert_eq!(items[2].url, "https://www.lanzouw.com/b-secondary");
+        assert_eq!(items[2].url, "https://www.lanzoux.com/b-secondary");
         assert_eq!(items[2].share_url, items[2].url);
-        assert_eq!(items[3].url, "https://www.lanzouw.com/b-url");
+        assert_eq!(items[3].url, "https://folder.lanzouq.com/b-url");
         assert_eq!(items[3].share_url, items[3].url);
-        assert_eq!(items[4].url, "https://www.lanzouw.com/b-href");
+        assert_eq!(items[4].url, "https://www.lanzoux.com/b-href");
         assert_eq!(items[4].share_url, items[4].url);
         let json = serde_json::to_string(&items).unwrap();
         assert!(!json.contains("evil.example"));

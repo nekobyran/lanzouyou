@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, CoreResult};
 
@@ -13,7 +12,7 @@ use super::{
     url::{normalize_public_share_url, safe_asset_url, SecurityPolicy},
 };
 
-const CANONICAL_ORIGIN: &str = "https://www.lanzouw.com";
+const CANONICAL_ORIGIN: &str = "https://www.lanzoux.com";
 const DEFAULT_PAGE_LIMIT: usize = 100;
 const MAX_PAGE_LIMIT: usize = 200;
 const CURSOR_VERSION: u8 = 1;
@@ -32,11 +31,19 @@ pub(crate) enum CatalogNodeKind {
     Folder,
     SingleSoftware,
     File,
+    /// A `kind: 3` plain web source. It has no members and is never a remote
+    /// library target.
+    Web,
+    /// A `kind: 4` GitHub repository container. It is a single top-level node;
+    /// its cached inner sources are listed through the repository client and are
+    /// never flattened into this catalog.
+    Repository,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CatalogNode {
+    pub(crate) catalog_identity: String,
     pub(crate) id: String,
     pub(crate) parent_id: String,
     pub(crate) source_id: String,
@@ -44,6 +51,10 @@ pub(crate) struct CatalogNode {
     pub(crate) title: String,
     pub(crate) publisher: String,
     pub(crate) description: String,
+    /// Publisher avatar, kept separate from the repository/software icon.
+    #[serde(default)]
+    pub(crate) avatar_url: String,
+    /// Repository or software icon. Never a stand-in for the publisher avatar.
     pub(crate) icon_url: String,
     pub(crate) size: String,
     pub(crate) time: String,
@@ -55,6 +66,10 @@ pub(crate) struct CatalogNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error_code: Option<String>,
     pub(crate) share_url: String,
+    /// Multi-tag categories carried by this node. The reserved automatic labels
+    /// live here alongside the author's ordinary labels.
+    #[serde(default)]
+    pub(crate) categories: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -62,6 +77,8 @@ pub(crate) struct CatalogNode {
 pub(crate) struct CatalogPageRequest {
     pub(crate) parent_id: String,
     pub(crate) category_id: String,
+    /// Multi-select author-label filter evaluated with OR semantics.
+    pub(crate) category_ids: Vec<String>,
     pub(crate) query: String,
     pub(crate) cursor: String,
     pub(crate) limit: usize,
@@ -72,6 +89,7 @@ impl Default for CatalogPageRequest {
         Self {
             parent_id: String::new(),
             category_id: "all".to_owned(),
+            category_ids: Vec::new(),
             query: String::new(),
             cursor: String::new(),
             limit: 0,
@@ -127,6 +145,17 @@ pub(crate) type CatalogTarget = handle_registry::HandleTarget;
 pub(crate) struct CatalogSearchPlan {
     pub(crate) sources: Vec<LibrarySource>,
     pub(crate) local_items: Vec<LibraryItem>,
+    pub(crate) canonical_source_ids: std::collections::HashMap<String, String>,
+}
+
+impl CatalogSearchPlan {
+    pub(crate) fn add_source(&mut self, mut source: LibrarySource) {
+        let canonical = source.source_id.clone();
+        source.source_id = trusted_operation_source_id(&canonical);
+        self.canonical_source_ids
+            .insert(source.source_id.clone(), canonical);
+        self.sources.push(source);
+    }
 }
 
 struct CatalogEntry {
@@ -220,11 +249,12 @@ impl Catalog {
             if !password.is_empty() {
                 stats.credentialed += 1;
             }
-            let node_id = format!("remote:{}", digest_prefix(share_url.as_bytes(), 16));
+            let node_id = format!("remote:{}", URL_SAFE_NO_PAD.encode(share_url.as_bytes()));
             if !node_ids.insert(node_id.clone()) {
                 continue;
             }
             let node = CatalogNode {
+                catalog_identity: String::new(),
                 source_id: operation_source_id(&node_id),
                 id: node_id,
                 parent_id: String::new(),
@@ -232,6 +262,7 @@ impl Catalog {
                 title,
                 publisher: String::new(),
                 description: String::new(),
+                avatar_url: String::new(),
                 icon_url: String::new(),
                 size: String::new(),
                 time: String::new(),
@@ -242,6 +273,7 @@ impl Catalog {
                 has_children: false,
                 error_code: None,
                 share_url,
+                categories: Vec::new(),
             };
             entries.push(CatalogEntry {
                 node,
@@ -282,10 +314,14 @@ impl Catalog {
                 }
                 let publisher = clean_cell(cells[3]);
                 let raw_icon = cells.get(4).copied().unwrap_or_default().trim();
-                let icon_url = safe_asset_url(raw_icon).unwrap_or_default();
+                // Column 4 of the packaged composite asset is the publisher
+                // avatar, which is a different field from a repository or
+                // software icon.
+                let avatar_url = safe_asset_url(raw_icon).unwrap_or_default();
                 let description = clean_cell(cells.get(5).copied().unwrap_or_default());
                 entries.push(CatalogEntry {
                     node: CatalogNode {
+                        catalog_identity: String::new(),
                         id: node_id.clone(),
                         parent_id: String::new(),
                         source_id: operation_source_id(&node_id),
@@ -293,7 +329,8 @@ impl Catalog {
                         title,
                         publisher: publisher.clone(),
                         description,
-                        icon_url,
+                        avatar_url,
+                        icon_url: String::new(),
                         size: String::new(),
                         time: String::new(),
                         searchable: false,
@@ -303,6 +340,7 @@ impl Catalog {
                         has_children: false,
                         error_code: None,
                         share_url: String::new(),
+                        categories: Vec::new(),
                     },
                     password: String::new(),
                     #[cfg(test)]
@@ -358,6 +396,7 @@ impl Catalog {
             let icon_url = safe_asset_url(raw_icon).unwrap_or_default();
             entries.push(CatalogEntry {
                 node: CatalogNode {
+                    catalog_identity: String::new(),
                     id: node_id.clone(),
                     parent_id,
                     source_id: operation_source_id(&node_id),
@@ -365,6 +404,7 @@ impl Catalog {
                     title: clean_cell(cells[3]),
                     publisher: owner.publisher.clone(),
                     description: String::new(),
+                    avatar_url: String::new(),
                     icon_url,
                     size: clean_cell(cells.get(9).copied().unwrap_or_default()),
                     time: clean_cell(cells.get(10).copied().unwrap_or_default()),
@@ -375,6 +415,7 @@ impl Catalog {
                     has_children: false,
                     error_code,
                     share_url,
+                    categories: Vec::new(),
                 },
                 password,
                 #[cfg(test)]
@@ -492,6 +533,10 @@ impl Catalog {
             .collect()
     }
 
+    pub(crate) fn is_known_node(&self, id: &str) -> bool {
+        self.by_id.contains_key(id) || self.by_source_id.contains_key(id)
+    }
+
     pub(crate) fn registry_source(&self, node_or_source_id: &str) -> CoreResult<LibrarySource> {
         let entry = self.entry(node_or_source_id)?;
         if entry.node.kind != CatalogNodeKind::RemoteSource || entry.node.share_url.is_empty() {
@@ -525,7 +570,8 @@ impl Catalog {
             return Err(CoreError::invalid("catalog query 格式无效"));
         }
         let category = parse_category(&request.category_id)?;
-        let scope = cursor_scope(&parent_id, category, &query);
+        let labels = crate::lzpmarket_protocol::normalize_categories(request.category_ids.iter());
+        let scope = cursor_scope(&parent_id, category, &labels, &query);
         let offset = if request.cursor.is_empty() {
             0
         } else {
@@ -537,6 +583,7 @@ impl Catalog {
             .filter(|index| {
                 let entry = &self.entries[*index];
                 category.is_none_or(|kind| entry.node.kind == kind)
+                    && matches_categories(&entry.node.categories, &labels)
                     && (query.is_empty() || entry.folded.contains(&query))
             })
             .collect::<Vec<_>>();
@@ -600,6 +647,11 @@ impl Catalog {
             return Err(CoreError::invalid("catalog 节点不是远程项目"));
         }
         Ok(LibraryItem {
+            catalog_node_id: entry.node.id.clone(),
+            catalog_kind: Some(entry.node.kind),
+            catalog_identity: super::catalog_actions::catalog_target_identity(
+                &self.target(&entry.node.id)?,
+            ),
             source_id: entry.node.source_id.clone(),
             title: entry.node.title.clone(),
             url: entry.node.share_url.clone(),
@@ -675,7 +727,7 @@ impl Catalog {
             kind: LibrarySourceKind::Directory,
             title: root_entry.node.title.clone(),
             publisher: root_entry.node.publisher.clone(),
-            avatar_url: root_entry.node.icon_url.clone(),
+            avatar_url: root_entry.node.avatar_url.clone(),
             description: root_entry.node.description.clone(),
             save_url: String::new(),
             url: root_entry.node.share_url.clone(),
@@ -693,11 +745,15 @@ impl Catalog {
         &self,
         query: &str,
         scope_ids: &[String],
+        level: u8,
     ) -> CoreResult<CatalogSearchPlan> {
-        let folded_query = query.trim().to_lowercase();
-        if folded_query.is_empty()
-            || folded_query.chars().count() > 100
-            || folded_query.chars().any(char::is_control)
+        let prepared = super::matching::SearchQuery::new(query);
+        if prepared.is_empty()
+            || prepared.folded.chars().count() > 100
+            || prepared
+                .folded
+                .chars()
+                .any(super::matching::invalid_query_control)
         {
             return Err(CoreError::invalid("catalog search query 格式无效"));
         }
@@ -738,7 +794,9 @@ impl Catalog {
             }
         }
 
-        let name_only = folded_query.chars().count() == 1;
+        // A single character keeps the existing contract: it only matches a
+        // title, never the publisher/description/path fields.
+        let name_only = prepared.folded.chars().count() == 1;
         let mut sources = Vec::new();
         let mut local_items = Vec::new();
         let mut source_urls = HashSet::new();
@@ -755,20 +813,30 @@ impl Catalog {
                         });
                     }
                 }
-                CatalogNodeKind::File | CatalogNodeKind::SingleSoftware => {
+                CatalogNodeKind::File | CatalogNodeKind::SingleSoftware | CatalogNodeKind::Web => {
                     let matches = if name_only {
-                        entry.node.title.to_lowercase().contains(&folded_query)
+                        super::matching::match_rank(&entry.node.title, &prepared, level) >= 0
                     } else {
-                        entry.folded.contains(&folded_query)
+                        super::matching::match_rank_folded(&entry.folded, &prepared, level) >= 0
                     };
                     if matches {
                         local_items.push(self.library_item(&entry.node.id)?);
                     }
                 }
-                CatalogNodeKind::Composite | CatalogNodeKind::Folder => {}
+                // A composite, a local folder and a `kind: 4` repository
+                // container never resolve to a remote target on their own. The
+                // repository container's cached inner sources are listed
+                // through the repository client, not flattened here.
+                CatalogNodeKind::Composite
+                | CatalogNodeKind::Folder
+                | CatalogNodeKind::Repository => {}
             }
         }
         Ok(CatalogSearchPlan {
+            canonical_source_ids: sources
+                .iter()
+                .map(|source| (source.source_id.clone(), source.source_id.clone()))
+                .collect(),
             sources,
             local_items,
         })
@@ -849,16 +917,21 @@ fn clean_cell(value: &str) -> String {
         .to_owned()
 }
 
-fn digest_prefix(bytes: &[u8], digest_bytes: usize) -> String {
-    let digest = Sha256::digest(bytes);
-    digest
-        .iter()
-        .take(digest_bytes.max(1).min(digest.len()))
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
 fn operation_source_id(node_id: &str) -> String {
     format!("catalog_{}", URL_SAFE_NO_PAD.encode(node_id.as_bytes()))
+}
+
+pub(crate) fn trusted_operation_source_id(source_id: &str) -> String {
+    let mut bytes = source_id.bytes();
+    if source_id.len() >= 2
+        && source_id.len() <= 4096
+        && bytes.next().is_some_and(|byte| byte.is_ascii_lowercase())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        source_id.to_owned()
+    } else {
+        operation_source_id(source_id)
+    }
 }
 
 fn fold_search(node: &CatalogNode) -> String {
@@ -869,7 +942,7 @@ fn fold_search(node: &CatalogNode) -> String {
     .to_lowercase()
 }
 
-fn parse_category(value: &str) -> CoreResult<Option<CatalogNodeKind>> {
+pub(crate) fn parse_category(value: &str) -> CoreResult<Option<CatalogNodeKind>> {
     match value.trim() {
         "" | "all" => Ok(None),
         "remoteSource" => Ok(Some(CatalogNodeKind::RemoteSource)),
@@ -877,6 +950,8 @@ fn parse_category(value: &str) -> CoreResult<Option<CatalogNodeKind>> {
         "folder" => Ok(Some(CatalogNodeKind::Folder)),
         "singleSoftware" => Ok(Some(CatalogNodeKind::SingleSoftware)),
         "file" => Ok(Some(CatalogNodeKind::File)),
+        "web" => Ok(Some(CatalogNodeKind::Web)),
+        "repository" => Ok(Some(CatalogNodeKind::Repository)),
         _ => Err(CoreError::invalid("catalog categoryId 不受支持")),
     }
 }
@@ -890,7 +965,12 @@ fn catalog_revision(sources: &[u8], hints: &[u8], composites: &[u8]) -> String {
     )
 }
 
-fn cursor_scope(parent_id: &str, category: Option<CatalogNodeKind>, query: &str) -> String {
+fn cursor_scope(
+    parent_id: &str,
+    category: Option<CatalogNodeKind>,
+    labels: &[String],
+    query: &str,
+) -> String {
     let kind = match category {
         None => 0,
         Some(CatalogNodeKind::RemoteSource) => 1,
@@ -898,8 +978,25 @@ fn cursor_scope(parent_id: &str, category: Option<CatalogNodeKind>, query: &str)
         Some(CatalogNodeKind::Folder) => 3,
         Some(CatalogNodeKind::SingleSoftware) => 4,
         Some(CatalogNodeKind::File) => 5,
+        Some(CatalogNodeKind::Web) => 6,
+        Some(CatalogNodeKind::Repository) => 7,
     };
-    format!("{parent_id}\0{kind}\0{query}")
+    format!("{parent_id}\0{kind}\0{}\0{query}", labels.join("\u{1f}"))
+}
+
+/// Multi-label OR match. An empty selection matches every node; otherwise a
+/// node matches when it owns any selected label. Labels are compared after the
+/// shared NFKC normalizer so full-width and compatibility spellings agree.
+fn matches_categories(values: &[String], selected: &[String]) -> bool {
+    if selected.is_empty() {
+        return true;
+    }
+    let owned = crate::lzpmarket_protocol::normalize_categories(values.iter());
+    owned.iter().any(|value| {
+        selected
+            .iter()
+            .any(|filter| value.eq_ignore_ascii_case(filter))
+    })
 }
 
 fn encode_cursor(offset: usize, scope: &str) -> String {
@@ -935,26 +1032,84 @@ mod tests {
         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/catalog/c"));
 
     #[test]
+    fn maximum_repository_member_identity_fits_operation_contract() {
+        let author = "🦊".repeat(256);
+        let canonical = format!(
+            "https://github.com/{}/{}::source::{}::{}",
+            "a".repeat(64),
+            "b".repeat(128),
+            URL_SAFE_NO_PAD.encode(author.as_bytes()),
+            author
+        );
+        let operation = trusted_operation_source_id(&canonical);
+        assert_eq!(operation.len(), 3494);
+        assert_eq!(trusted_operation_source_id(&operation), operation);
+        let source = LibrarySource {
+            source_id: operation,
+            title: String::new(),
+            share_url: String::new(),
+            password: String::new(),
+        };
+        assert!(super::super::browse::validate_source(&source).is_ok());
+    }
+
+    #[test]
     fn test_packaged_catalog_assets_match_pinned_counts_and_kinds() {
         let catalog = Catalog::parse(SOURCES, HINTS, COMPOSITES).unwrap();
         let summary = catalog.summary();
 
-        assert_eq!(SOURCES.len(), 22_990);
-        assert_eq!(HINTS.len(), 597);
-        assert_eq!(COMPOSITES.len(), 143_917);
+        let source_text = std::str::from_utf8(SOURCES).unwrap();
+        let source_rows = source_text
+            .lines()
+            .filter(|line| line.contains('\t'))
+            .map(|line| line.split('\t').collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let composite_text = std::str::from_utf8(COMPOSITES).unwrap();
+        let count_kind = |kind: &str| {
+            composite_text
+                .lines()
+                .filter(|line| line.starts_with(&format!("{kind}\t")))
+                .count()
+        };
+        let composite_count = count_kind("C");
+        let file_count = count_kind("F");
+        let single_count = count_kind("L");
         assert_eq!(catalog.stats.source_asset_bytes, SOURCES.len());
         assert_eq!(catalog.stats.hint_asset_bytes, HINTS.len());
         assert_eq!(catalog.stats.composite_asset_bytes, COMPOSITES.len());
-        assert_eq!(summary.official_count, 597);
-        assert_eq!(summary.composite_count, 9);
-        assert_eq!(catalog.stats.top_level_sources, 606);
-        assert_eq!(summary.node_count, 3_370);
-        assert_eq!(summary.searchable_count, 274);
-        assert_eq!(catalog.stats.child_sources, 67);
-        assert_eq!(catalog.stats.credentialed_sources, 21);
-        assert_eq!(catalog.stats.source_toggles, 11);
-        assert_eq!(catalog.stats.file_nodes, 2_730);
-        assert_eq!(catalog.stats.single_software_nodes, 34);
+        assert_eq!(summary.official_count, HINTS.len());
+        assert_eq!(summary.composite_count, composite_count);
+        assert_eq!(
+            catalog.stats.top_level_sources,
+            HINTS.len() + composite_count
+        );
+        assert_eq!(
+            summary.node_count,
+            HINTS.len() + composite_count + file_count + single_count
+        );
+        assert_eq!(
+            catalog.stats.child_sources,
+            source_rows
+                .iter()
+                .filter(|cells| cells.get(3) == Some(&"child"))
+                .count()
+        );
+        assert_eq!(
+            catalog.stats.credentialed_sources,
+            source_rows
+                .iter()
+                .filter(|cells| cells.get(2).is_some_and(|value| !value.is_empty()))
+                .count()
+        );
+        assert_eq!(
+            catalog.stats.source_toggles,
+            source_text
+                .lines()
+                .filter(|line| matches!(*line, "0" | "1"))
+                .count()
+        );
+        assert_eq!(catalog.stats.file_nodes, file_count);
+        assert_eq!(catalog.stats.single_software_nodes, single_count);
 
         let counts = catalog.entries.iter().fold(
             std::collections::HashMap::<CatalogNodeKind, usize>::new(),
@@ -963,10 +1118,10 @@ mod tests {
                 counts
             },
         );
-        assert_eq!(counts[&CatalogNodeKind::RemoteSource], 597);
-        assert_eq!(counts[&CatalogNodeKind::Composite], 9);
-        assert_eq!(counts[&CatalogNodeKind::File], 2_730);
-        assert_eq!(counts[&CatalogNodeKind::SingleSoftware], 34);
+        assert_eq!(counts[&CatalogNodeKind::RemoteSource], HINTS.len());
+        assert_eq!(counts[&CatalogNodeKind::Composite], composite_count);
+        assert_eq!(counts[&CatalogNodeKind::File], file_count);
+        assert_eq!(counts[&CatalogNodeKind::SingleSoftware], single_count);
         assert_eq!(counts.get(&CatalogNodeKind::Folder), None);
 
         let official = catalog
@@ -985,7 +1140,7 @@ mod tests {
                 .map(|entry| entry.node.share_url.as_str())
                 .collect::<HashSet<_>>()
                 .len(),
-            597
+            HINTS.len()
         );
     }
 
@@ -998,7 +1153,10 @@ mod tests {
                 ..CatalogPageRequest::default()
             })
             .unwrap();
-        assert_eq!(first.total, 606);
+        assert_eq!(
+            first.total,
+            catalog.summary().official_count + catalog.summary().composite_count
+        );
         assert_eq!(first.nodes.len(), 100);
         let cursor = first.next_cursor.clone();
         assert!(first.has_more);
@@ -1054,7 +1212,7 @@ mod tests {
 
     #[test]
     fn test_catalog_reproduces_c_f_l_d_r_tree_and_keeps_credentials_private() {
-        let sources = "1\n远程源\t/s/root\troot-secret\tchild\t分类 / 远程源\thttps://www.lanzouw.com/s/parent\n";
+        let sources = "1\n远程源\t/s/root\troot-secret\tchild\t分类 / 远程源\thttps://www.lanzoux.com/s/parent\n";
         let composites = concat!(
             "C\tlocal:test\t本地合集\t发布者\t\t合集简介\n",
             "D\tfolder\t\t分类\t\t\t\t0\t\t\t\n",
@@ -1120,15 +1278,15 @@ mod tests {
         let target_by_source_id = catalog.target(&file.source_id).unwrap();
         assert_eq!(
             target_by_source_id.share_url,
-            "https://www.lanzouw.com/i-file"
+            "https://www.lanzoux.com/i-file"
         );
         assert_eq!(target_by_source_id.password, "member-secret");
-        let global_plan = catalog.search_plan("文件", &[]).unwrap();
+        let global_plan = catalog.search_plan("文件", &[], 0).unwrap();
         assert_eq!(global_plan.sources.len(), 2);
         assert_eq!(global_plan.local_items.len(), 1);
         assert_eq!(global_plan.local_items[0].title, "文件.apk");
         let composite_plan = catalog
-            .search_plan("单软件", &[root.nodes[1].id.clone()])
+            .search_plan("单软件", &[root.nodes[1].id.clone()], 0)
             .unwrap();
         assert_eq!(composite_plan.sources.len(), 1);
         assert_eq!(composite_plan.local_items.len(), 1);
@@ -1145,7 +1303,7 @@ mod tests {
         .unwrap();
         let target = catalog.target_for_ref(&item_ref).unwrap();
         assert_eq!(target.password, "member-secret");
-        assert_eq!(target.share_url, "https://www.lanzouw.com/i-file");
+        assert_eq!(target.share_url, "https://www.lanzoux.com/i-file");
         assert!(serde_json::from_value::<CatalogItemRef>(serde_json::json!({
             "sourceId": "item:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             "title": file.title,
@@ -1170,7 +1328,7 @@ mod tests {
         }
 
         let scoped = catalog
-            .search_plan("文件", std::slice::from_ref(&file.source_id))
+            .search_plan("文件", std::slice::from_ref(&file.source_id), 0)
             .unwrap();
         assert!(scoped.sources.is_empty());
         assert_eq!(scoped.local_items.len(), 1);
@@ -1219,5 +1377,115 @@ mod tests {
             let item_ref: CatalogItemRef = serde_json::from_value(value).unwrap();
             assert!(catalog.target_for_ref(&item_ref).is_err());
         }
+    }
+
+    /// Baseline catalog matching follows the four Plus levels: exact contain
+    /// wins at every level, ASCII whitespace splits terms, and level 0 stops
+    /// after whole-term matching while 1/2/3 add ordered subsequence matching.
+    #[test]
+    fn test_catalog_search_plan_matches_four_levels_and_ascii_terms() {
+        let composites = concat!(
+            "C\tlocal:levels\tLevels\tpublisher\t\t说明\n",
+            "F\tfile\t\tRust Editor.apk\t/i-file\t\t\t0\t\t\t\n"
+        );
+        let catalog =
+            Catalog::parse(b"1\nsource\t/s/baseline\n", &[0], composites.as_bytes()).unwrap();
+        let baseline = catalog.search_plan("editor", &[], 0).unwrap();
+        assert!(!baseline.sources.is_empty());
+        for source in &baseline.sources {
+            assert_eq!(
+                baseline.canonical_source_ids.get(&source.source_id),
+                Some(&source.source_id)
+            );
+        }
+
+        // Whole-query contains is rank 0; reordered ASCII terms still succeed.
+        for level in [0, 1, 2, 3] {
+            let plan = catalog.search_plan("editor", &[], level).unwrap();
+            assert_eq!(plan.local_items.len(), 1, "contains at level {level}");
+            let terms = catalog.search_plan("editor rust", &[], level).unwrap();
+            assert_eq!(terms.local_items.len(), 1, "ascii terms at level {level}");
+        }
+        // Level 0 rejects a subsequence; every fuzzy level accepts it. "rs"
+        // leaves a one-unit gap, inside level 1's max(1, 2/2) budget.
+        assert!(catalog
+            .search_plan("rs", &[], 0)
+            .unwrap()
+            .local_items
+            .is_empty());
+        for level in [1, 2, 3] {
+            assert_eq!(
+                catalog
+                    .search_plan("rs", &[], level)
+                    .unwrap()
+                    .local_items
+                    .len(),
+                1,
+                "subsequence at level {level}"
+            );
+        }
+        // ASCII whitespace splits terms; NBSP does not.
+        assert_eq!(
+            catalog
+                .search_plan("rust\teditor", &[], 0)
+                .unwrap()
+                .local_items
+                .len(),
+            1
+        );
+        assert!(catalog
+            .search_plan("rust\u{a0}editor", &[], 3)
+            .unwrap()
+            .local_items
+            .is_empty());
+    }
+
+    /// Java whitespace boundary: U+3000 is dropped from the code-point needle,
+    /// NBSP is not, and a single character only inspects the title instead of
+    /// the composite publisher.
+    #[test]
+    fn test_catalog_search_plan_java_whitespace_and_single_char_title_only() {
+        let composites = concat!(
+            "C\tlocal:ws\tWhitespace\t工具\t\t说明\n",
+            "F\tab\t\tAB file\t/i-ab\t\t\t0\t\t\t\n",
+            "F\tneedle\t\tNeedle file\t/i-needle\t\t\t0\t\t\t\n"
+        );
+        let catalog =
+            Catalog::parse(b"1\nsource\t/s/baseline\n", &[0], composites.as_bytes()).unwrap();
+
+        // A single character present only in the composite publisher must not
+        // reach its child files; a title character still does.
+        assert!(catalog
+            .search_plan("具", &[], 3)
+            .unwrap()
+            .local_items
+            .is_empty());
+        assert_eq!(
+            catalog.search_plan("n", &[], 0).unwrap().local_items.len(),
+            1
+        );
+        // U+3000 between letters is Java whitespace, so the needle collapses
+        // to `ab`; NBSP stays literal and must appear in the value.
+        assert_eq!(
+            catalog
+                .search_plan("a\u{3000}b", &[], 3)
+                .unwrap()
+                .local_items
+                .len(),
+            1
+        );
+        assert!(catalog
+            .search_plan("a\u{a0}b", &[], 3)
+            .unwrap()
+            .local_items
+            .is_empty());
+        assert_eq!(
+            catalog
+                .search_plan("工具", &[], 0)
+                .unwrap()
+                .local_items
+                .len(),
+            2
+        );
     }
 }

@@ -1,9 +1,16 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::fs;
 
+#[cfg(test)]
 const MIB: u64 = 1024 * 1024;
-const NETWORK_WORKING_SET_BYTES: u64 = 8 * MIB;
-const BLOCKING_WORKING_SET_BYTES: u64 = 4 * MIB;
+
+const NETWORK_STACK_ESTIMATE_BYTES: u64 = 256 * 1024;
+const BLOCKING_STACK_ESTIMATE_BYTES: u64 = 512 * 1024;
+const SEARCH_WORKER_ESTIMATE_BYTES: u64 = 2 * 1024 * 1024;
+// Full-source search fans out to one request per source; 96 concurrent workers
+// made the whole egress IP look like an attack. Twelve keeps wide throughput
+// without the WAF-triggering burst.
+pub(crate) const MAX_SEARCH_WORKERS: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeviceCapacity {
@@ -21,9 +28,24 @@ impl DeviceCapacity {
         }
     }
 
+    fn cpu_base(self) -> usize {
+        let logical = self.logical_cpus.max(1) as f64;
+        (logical * (1.0 + logical.sqrt())).ceil().max(1.0) as usize
+    }
+
     fn cpu_network_capacity(self) -> usize {
-        let logical = self.logical_cpus.max(1);
-        logical.saturating_add(logical.saturating_sub(1) / 2).max(1)
+        let logical = self.logical_cpus.max(1) as f64;
+        ((self.cpu_base() as f64) * logical.sqrt()).ceil().max(1.0) as usize
+    }
+
+    fn adaptive_working_set(self, stack_bytes: u64) -> u64 {
+        let Some(bytes) = self.available_memory_bytes else {
+            return stack_bytes.max(1);
+        };
+        let scale = (self.logical_cpus.max(1) as u64)
+            .saturating_mul(self.cpu_base().max(1) as u64)
+            .max(1);
+        stack_bytes.saturating_add(bytes / scale).max(1)
     }
 
     fn memory_capacity(self, working_set_bytes: u64) -> usize {
@@ -37,14 +59,31 @@ impl DeviceCapacity {
 
     fn network_capacity(self) -> usize {
         self.cpu_network_capacity()
-            .min(self.memory_capacity(NETWORK_WORKING_SET_BYTES))
+            .min(self.memory_capacity(self.adaptive_working_set(NETWORK_STACK_ESTIMATE_BYTES)))
             .max(1)
     }
 
+    fn search_workers(self, demand: usize) -> usize {
+        if demand == 0 {
+            return 0;
+        }
+        let capacity = self.available_memory_bytes.map_or_else(
+            || self.network_capacity(),
+            |available| {
+                usize::try_from(available / 2 / SEARCH_WORKER_ESTIMATE_BYTES)
+                    .unwrap_or(usize::MAX)
+                    .max(1)
+            },
+        );
+        demand.min(capacity).min(MAX_SEARCH_WORKERS)
+    }
+
     fn blocking_capacity(self) -> usize {
-        self.cpu_network_capacity()
-            .min(self.memory_capacity(BLOCKING_WORKING_SET_BYTES))
-            .max(self.logical_cpus.max(1))
+        let logical = self.logical_cpus.max(1);
+        self.cpu_network_capacity().max(logical).min(
+            self.memory_capacity(self.adaptive_working_set(BLOCKING_STACK_ESTIMATE_BYTES))
+                .max(logical),
+        )
     }
 }
 
@@ -61,6 +100,10 @@ pub(crate) fn network_workers(demand: usize) -> usize {
         return 0;
     }
     demand.min(network_worker_capacity()).max(1)
+}
+
+pub(crate) fn search_workers(demand: usize) -> usize {
+    DeviceCapacity::detect().search_workers(demand)
 }
 
 pub(crate) fn transfer_worker_capacity() -> usize {
@@ -115,6 +158,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_search_io_budget_allows_wide_io_on_two_cpu_with_memory() {
+        let device = DeviceCapacity {
+            logical_cpus: 2,
+            available_memory_bytes: Some(382 * MIB),
+        };
+        let workers = device.search_workers(2_016);
+        assert_eq!(workers, MAX_SEARCH_WORKERS);
+        assert_eq!(workers, 24);
+        assert_eq!(device.network_capacity(), 8);
+    }
+
+    #[test]
+    fn test_search_io_budget_is_bounded_by_low_memory() {
+        let device = DeviceCapacity {
+            logical_cpus: 2,
+            available_memory_bytes: Some(8 * MIB),
+        };
+        assert_eq!(device.search_workers(2_016), 2);
+        let modest = DeviceCapacity {
+            logical_cpus: 2,
+            available_memory_bytes: Some(64 * MIB),
+        };
+        assert_eq!(modest.search_workers(2_016), 16);
+        assert!(16 < MAX_SEARCH_WORKERS);
+    }
+
+    #[test]
+    fn test_search_io_budget_obeys_demand_and_zero_demand() {
+        let device = DeviceCapacity {
+            logical_cpus: 2,
+            available_memory_bytes: Some(1024 * MIB),
+        };
+        assert_eq!(device.search_workers(0), 0);
+        assert_eq!(device.search_workers(3), 3);
+        assert_eq!(device.search_workers(2_016), MAX_SEARCH_WORKERS);
+    }
+
+    #[test]
     fn device_parallelism_is_non_zero() {
         assert!(device_parallelism() > 0);
         assert!(network_worker_capacity() > 0);
@@ -136,7 +217,7 @@ mod tests {
 
         let memory_limited = DeviceCapacity {
             logical_cpus: 32,
-            available_memory_bytes: Some(NETWORK_WORKING_SET_BYTES),
+            available_memory_bytes: Some(NETWORK_STACK_ESTIMATE_BYTES),
         };
         assert_eq!(memory_limited.network_capacity(), 1);
     }

@@ -39,6 +39,29 @@ enum DocumentPolicy {
 }
 
 pub(crate) fn fetch_text(value: &str) -> CoreResult<LibraryDocument> {
+    if let Some(source) = super::cloud_content::source_for(value)? {
+        let folder = super::browse::metadata(
+            source.clone(),
+            super::url::SecurityPolicy::Production,
+            std::sync::Arc::new(super::rate_limit::RateLimiter::production()),
+        )?;
+        if folder.kind == super::model::LibrarySourceKind::Directory {
+            return Ok(LibraryDocument {
+                text: folder.description,
+                source_kind: "lanzou_description",
+            });
+        }
+        let bytes = super::cloud_content::read_file(&source, MAX_DOCUMENT_BYTES)?;
+        let text =
+            String::from_utf8(bytes).map_err(|_| CoreError::parse("云文档不是有效UTF-8文本"))?;
+        if text.contains('\0') {
+            return Err(CoreError::parse("云文档包含无效字符"));
+        }
+        return Ok(LibraryDocument {
+            text: text.trim_start_matches('\u{feff}').replace('\r', ""),
+            source_kind: "lanzou_text_file",
+        });
+    }
     fetch_text_with_policy(value, DocumentPolicy::Production)
 }
 

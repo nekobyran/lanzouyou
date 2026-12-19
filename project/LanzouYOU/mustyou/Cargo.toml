@@ -1,0 +1,77 @@
+[workspace]
+
+[package]
+name = "lanzouyou-mustyou"
+version = "1.0.3-mustyou.1"
+edition = "2024"
+
+[dependencies]
+rustui = { package = "rustui-rust", path = "D:/vibecoding/project/material-design/project/rustui-rust", default-features = false, features = ["app-runtime"] }
+lanzouyou_core = { path = "../native/lanzouyou_core" }
+serde_json = "1"
+
+[features]
+default = []
+gpu = ["rustui/gpu"]
+webview = ["rustui/app-webview"]
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.release]
+debug = 0
+incremental = false
+lto = "thin"
+opt-level = "s"
+panic = "unwind"
+strip = "symbols"
+
+[profile.release.package.lanzouyou-mustyou]
+codegen-units = 1
+opt-level = "s"
+
+[profile.release.package.rustui-rust]
+codegen-units = 1
+opt-level = "s"
+
+[profile.release.package.taffy]
+opt-level = 3
+
+[profile.release.package.ui-core]
+opt-level = 3
+
+[profile.release.package.ui-flutterdesign]
+codegen-units = 1
+opt-level = "s"
+
+[profile.release.package.ui-material3]
+opt-level = 3
+
+[profile.release.package.ui-platform]
+codegen-units = 1
+opt-level = "s"
+
+[profile.release.package.ui-render]
+opt-level = 3
+
+[profile.release.package.vello_common]
+opt-level = 3
+
+[profile.release.package.vello_cpu]
+opt-level = 3
+
+[profile.release.package.vello_gpu]
+opt-level = 3
+
+[profile.release.package.wgpu]
+opt-level = 3
+
+[profile.release.package.wgpu-core]
+opt-level = 3
+
+[profile.release.package.wgpu-hal]
+opt-level = 3

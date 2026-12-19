@@ -54,16 +54,48 @@ impl SessionClient {
         kind: UploadKind,
         operation: Option<&OperationHandle>,
     ) -> CoreResult<Value> {
+        self.upload_controlled(folder_id, path, compat_wrap, kind, operation, None)
+    }
+
+    pub(crate) fn upload_fragment_file(
+        &self,
+        folder_id: &str,
+        path: &str,
+        operation: Option<&OperationHandle>,
+    ) -> CoreResult<Value> {
+        self.upload_controlled(
+            folder_id,
+            path,
+            false,
+            UploadKind::File,
+            operation,
+            Some(UploadProgressWindow::Shared),
+        )
+    }
+
+    fn upload_controlled(
+        &self,
+        folder_id: &str,
+        path: &str,
+        compat_wrap: bool,
+        kind: UploadKind,
+        operation: Option<&OperationHandle>,
+        window: Option<UploadProgressWindow>,
+    ) -> CoreResult<Value> {
         if let Some(operation) = operation {
             operation.check_cancelled()?;
-            operation.set_total_units(1);
+            if window.is_none() {
+                operation.set_total_units(1);
+            }
         }
         self.require_session()?;
         validation::id(folder_id, "folderId")?;
         let prepared = compat::prepare(Path::new(path), compat_wrap, kind)?;
         if let Some(operation) = operation {
             operation.check_cancelled()?;
-            operation.set_transfer_progress(0, prepared.upload_bytes);
+            if window.is_none() {
+                operation.set_transfer_progress(0, prepared.upload_bytes);
+            }
         }
         let fields = map(&[
             ("task", "1"),
@@ -75,13 +107,14 @@ impl SessionClient {
         ]);
         let url = format!("{}/html5up.php", self.http.bases.pc);
         let response = match operation {
-            Some(operation) => self.http.upload_with_operation(
+            Some(operation) => self.http.upload_with_progress_window(
                 &url,
                 &self.cookie,
                 &fields,
                 &prepared.path,
                 &prepared.remote_name,
                 Some(operation),
+                window,
             ),
             None => self.http.upload(
                 &url,
@@ -109,7 +142,7 @@ impl SessionClient {
             "compatWrapped": prepared.compat_wrapped,
             "kind": match kind { UploadKind::Auto => "auto", UploadKind::File => "file" }
         });
-        if let Some(operation) = operation {
+        if let Some(operation) = operation.filter(|_| window.is_none()) {
             operation.set_transfer_progress(prepared.upload_bytes, prepared.upload_bytes);
             operation.complete_unit(0);
         }
@@ -156,7 +189,7 @@ impl SessionClient {
             &prepared.path,
             &prepared.remote_name,
             Some(operation),
-            Some(UploadProgressWindow {
+            Some(UploadProgressWindow::Sequential {
                 base_bytes: base_uploaded_bytes,
                 total_bytes: aggregate_total_bytes,
             }),
@@ -477,13 +510,13 @@ fn validate_directory_upload_source(
     expected_bytes: u64,
 ) -> CoreResult<()> {
     let metadata = fs::symlink_metadata(path)?;
-    let mut unsafe_path = metadata.file_type().is_symlink() || !metadata.is_file();
+    let unsafe_path = metadata.file_type().is_symlink() || !metadata.is_file();
     #[cfg(windows)]
-    {
+    let unsafe_path = {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        unsafe_path |= metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    }
+        unsafe_path || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
     if unsafe_path {
         return Err(CoreError::new(
             "unsafe_local_path",
@@ -516,7 +549,7 @@ fn value_string(value: &Value) -> Option<String> {
         .or_else(|| value.as_i64().map(|number| number.to_string()))
 }
 
-fn part_path(destination: &Path) -> PathBuf {
+pub(crate) fn part_path(destination: &Path) -> PathBuf {
     let file_name = destination
         .file_name()
         .and_then(|name| name.to_str())
@@ -530,7 +563,7 @@ fn cleanup_partial_download<T>(part_path: &Path, result: &CoreResult<T>) {
     }
 }
 
-fn create_copy_temp_dir(root: &Path, id: &str) -> CoreResult<PathBuf> {
+pub(crate) fn create_copy_temp_dir(root: &Path, id: &str) -> CoreResult<PathBuf> {
     for _ in 0..16 {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -547,7 +580,7 @@ fn create_copy_temp_dir(root: &Path, id: &str) -> CoreResult<PathBuf> {
     Err(CoreError::io("无法创建唯一复制临时目录"))
 }
 
-fn finalize_download(
+pub(crate) fn finalize_download(
     part_path: &Path,
     requested_destination: &Path,
     directory_target: Option<&Path>,

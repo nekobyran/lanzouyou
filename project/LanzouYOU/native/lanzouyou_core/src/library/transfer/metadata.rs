@@ -5,8 +5,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, CoreResult};
 
@@ -20,6 +20,8 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct TransferMetadata {
     pub schema_version: u8,
+    pub source_id_base64: String,
+    pub share_url_base64: String,
     pub file_name: String,
     pub committed_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -33,9 +35,17 @@ pub(crate) struct TransferMetadata {
 }
 
 impl TransferMetadata {
-    pub(crate) fn new(file_name: String, generation: u64, control_epoch: u64) -> Self {
+    pub(crate) fn new(
+        source_id: &str,
+        canonical_share_url: &str,
+        file_name: String,
+        generation: u64,
+        control_epoch: u64,
+    ) -> Self {
         Self {
             schema_version: METADATA_SCHEMA_VERSION,
+            source_id_base64: URL_SAFE_NO_PAD.encode(source_id.as_bytes()),
+            share_url_base64: URL_SAFE_NO_PAD.encode(canonical_share_url.as_bytes()),
             file_name,
             committed_bytes: 0,
             total_bytes: None,
@@ -60,8 +70,15 @@ impl TransferMetadata {
         self.total_bytes = validator.total_bytes;
     }
 
-    fn validate(&self, expected_file_name: &str) -> CoreResult<()> {
+    fn validate(
+        &self,
+        expected_source_id: &str,
+        expected_share_url: &str,
+        expected_file_name: &str,
+    ) -> CoreResult<()> {
         if self.schema_version != METADATA_SCHEMA_VERSION
+            || self.source_id_base64 != URL_SAFE_NO_PAD.encode(expected_source_id.as_bytes())
+            || self.share_url_base64 != URL_SAFE_NO_PAD.encode(expected_share_url.as_bytes())
             || self.file_name != expected_file_name
             || self.committed_bytes > self.total_bytes.unwrap_or(u64::MAX)
             || self
@@ -88,12 +105,7 @@ pub(crate) struct TransferPaths {
 }
 
 impl TransferPaths {
-    pub(crate) fn for_identity(
-        directory: &Path,
-        source_id: &str,
-        canonical_share_url: &str,
-        file_name: &str,
-    ) -> CoreResult<Self> {
+    pub(crate) fn for_target(directory: &Path, file_name: &str) -> CoreResult<Self> {
         if !directory.is_absolute() {
             return Err(CoreError::invalid("下载目录必须是绝对路径"));
         }
@@ -103,16 +115,45 @@ impl TransferPaths {
         if !root.is_dir() {
             return Err(CoreError::invalid("下载目录不是文件夹"));
         }
-        let fingerprint = identity_fingerprint(source_id, canonical_share_url, file_name);
+        let transfer_root = root.join(".lanzouyou-transfers");
+        if transfer_root.exists() {
+            reject_link_or_reparse(&transfer_root)?;
+            if !transfer_root.is_dir() {
+                return Err(path_escape());
+            }
+        } else {
+            fs::create_dir(&transfer_root)?;
+        }
+        let transfer_root = fs::canonicalize(&transfer_root)?;
+        if transfer_root.parent() != Some(root.as_path()) {
+            return Err(path_escape());
+        }
+
+        let slot_root = transfer_root.join(file_name);
+        if slot_root.exists() {
+            reject_link_or_reparse(&slot_root)?;
+            if !slot_root.is_dir() {
+                return Err(path_escape());
+            }
+        } else {
+            fs::create_dir(&slot_root)?;
+        }
+        let slot_root = fs::canonicalize(&slot_root)?;
+        if slot_root.parent() != Some(transfer_root.as_path()) {
+            return Err(path_escape());
+        }
+
         Ok(Self {
-            part: root.join(format!(".lanzouyou-{fingerprint}.part")),
-            metadata: root.join(format!(".lanzouyou-{fingerprint}.meta.json")),
-            root,
+            part: slot_root.join("part"),
+            metadata: slot_root.join("metadata.json"),
+            root: slot_root,
         })
     }
 
     pub(crate) fn load_or_new(
         &self,
+        source_id: &str,
+        canonical_share_url: &str,
         file_name: &str,
         generation: u64,
         control_epoch: u64,
@@ -120,6 +161,8 @@ impl TransferPaths {
         self.ensure_root_unchanged()?;
         if !self.metadata.exists() {
             return Ok(TransferMetadata::new(
+                source_id,
+                canonical_share_url,
                 file_name.to_owned(),
                 generation,
                 control_epoch,
@@ -137,7 +180,7 @@ impl TransferPaths {
         }
         let metadata: TransferMetadata =
             serde_json::from_slice(&bytes).map_err(|_| metadata_corrupt("下载断点元数据损坏"))?;
-        metadata.validate(file_name)?;
+        metadata.validate(source_id, canonical_share_url, file_name)?;
         self.ensure_root_unchanged()?;
         Ok(metadata)
     }
@@ -172,9 +215,14 @@ impl TransferPaths {
         Ok(actual != original)
     }
 
-    pub(crate) fn write_metadata_atomic(&self, metadata: &TransferMetadata) -> CoreResult<()> {
+    pub(crate) fn write_metadata_atomic(
+        &self,
+        metadata: &TransferMetadata,
+        source_id: &str,
+        canonical_share_url: &str,
+    ) -> CoreResult<()> {
         self.ensure_root_unchanged()?;
-        metadata.validate(&metadata.file_name)?;
+        metadata.validate(source_id, canonical_share_url, &metadata.file_name)?;
         let bytes = serde_json::to_vec(metadata)
             .map_err(|_| CoreError::new("internal_error", "下载元数据序列化失败", false))?;
         if bytes.len() as u64 > MAX_METADATA_BYTES {
@@ -211,6 +259,17 @@ impl TransferPaths {
         }
     }
 
+    pub(crate) fn remove_container(&self) -> CoreResult<()> {
+        self.ensure_root_unchanged()?;
+        fs::remove_dir(&self.root)?;
+        let transfer_root = self.root.parent().ok_or_else(path_escape)?;
+        let destination_root = transfer_root.parent().ok_or_else(path_escape)?;
+        if fs::read_dir(transfer_root)?.next().is_none() {
+            fs::remove_dir(transfer_root)?;
+        }
+        sync_directory(destination_root)
+    }
+
     pub(crate) fn verify_part_before_publish(&self) -> CoreResult<()> {
         self.ensure_root_unchanged()?;
         reject_link_or_reparse(&self.part)?;
@@ -239,20 +298,6 @@ impl TransferPaths {
         }
         Ok(())
     }
-}
-
-fn identity_fingerprint(source_id: &str, canonical_share_url: &str, file_name: &str) -> String {
-    let mut digest = Sha256::new();
-    for value in [source_id, canonical_share_url, file_name] {
-        digest.update((value.len() as u64).to_be_bytes());
-        digest.update(value.as_bytes());
-    }
-    digest
-        .finalize()
-        .iter()
-        .take(16)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 fn reject_link_or_reparse(path: &Path) -> CoreResult<()> {
@@ -365,8 +410,25 @@ fn atomic_replace(source: &Path, destination: &Path) -> CoreResult<()> {
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
 fn sync_directory(path: &Path) -> CoreResult<()> {
-    File::open(path)?.sync_all()?;
+    sync_directory_with(
+        cfg!(target_os = "android"),
+        || File::open(path),
+        |file| file.sync_all(),
+    )?;
     Ok(())
+}
+
+#[cfg(any(test, target_os = "android", target_os = "linux"))]
+fn sync_directory_with(
+    android: bool,
+    open: impl FnOnce() -> std::io::Result<File>,
+    sync: impl FnOnce(&File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let directory = open()?;
+    match sync(&directory) {
+        Err(error) if android && error.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        result => result,
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
@@ -390,47 +452,82 @@ fn path_escape() -> CoreError {
 mod tests {
     use super::*;
 
-    fn paths(directory: &Path) -> TransferPaths {
-        TransferPaths::for_identity(
-            directory,
-            "source-one",
-            "https://www.lanzouw.com/b1",
-            "app.apk",
-        )
-        .unwrap()
+    const SOURCE_ID: &str = "source-one";
+    const SHARE_URL: &str = "https://www.lanzouw.com/b1";
+
+    #[test]
+    fn test_directory_sync_android_ignores_only_sync_einval() {
+        let open = tempfile::tempfile;
+        assert!(
+            sync_directory_with(true, open, |_| Err(std::io::Error::from_raw_os_error(22))).is_ok()
+        );
+        for code in [5, 13, 28] {
+            let error =
+                sync_directory_with(true, open, |_| Err(std::io::Error::from_raw_os_error(code)))
+                    .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
     }
 
     #[test]
-    fn test_paths_are_deterministic_bounded_and_identity_scoped() {
+    fn test_directory_sync_open_error_is_never_ignored() {
+        for code in [22, 5, 13, 28] {
+            let error = sync_directory_with(
+                true,
+                || Err(std::io::Error::from_raw_os_error(code)),
+                |_| panic!("sync must not run when open fails"),
+            )
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
+    }
+
+    #[test]
+    fn test_directory_sync_non_android_preserves_einval() {
+        let error = sync_directory_with(false, tempfile::tempfile, |_| {
+            Err(std::io::Error::from_raw_os_error(22))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(22));
+    }
+
+    fn paths(directory: &Path) -> TransferPaths {
+        TransferPaths::for_target(directory, "app.apk").unwrap()
+    }
+
+    #[test]
+    fn test_paths_are_deterministic_and_scoped_by_final_target() {
         let directory = tempfile::tempdir().unwrap();
         let first = paths(directory.path());
         let same = paths(directory.path());
-        let other = TransferPaths::for_identity(
-            directory.path(),
-            "source-two",
-            "https://www.lanzouw.com/b1",
-            "app.apk",
-        )
-        .unwrap();
 
         assert_eq!(first, same);
-        assert_ne!(first.part, other.part);
-        let canonical_directory = fs::canonicalize(directory.path()).unwrap();
-        assert_eq!(first.part.parent(), Some(canonical_directory.as_path()));
-        assert!(first.part.file_name().unwrap().to_string_lossy().len() < 80);
+        assert_eq!(first.part.file_name().unwrap(), "part");
+        assert_eq!(first.metadata.file_name().unwrap(), "metadata.json");
+        assert_eq!(
+            first.part.parent().and_then(Path::file_name),
+            Some(std::ffi::OsStr::new("app.apk"))
+        );
     }
 
     #[test]
     fn test_metadata_roundtrip_is_strict_and_contains_no_transport_secrets() {
         let directory = tempfile::tempdir().unwrap();
         let paths = paths(directory.path());
-        let mut metadata = TransferMetadata::new("app.apk".to_owned(), 2, 7);
+        let mut metadata = TransferMetadata::new(SOURCE_ID, SHARE_URL, "app.apk".to_owned(), 2, 7);
         metadata.committed_bytes = 4;
         metadata.total_bytes = Some(10);
         metadata.etag = Some("\"v1\"".to_owned());
-        paths.write_metadata_atomic(&metadata).unwrap();
+        paths
+            .write_metadata_atomic(&metadata, SOURCE_ID, SHARE_URL)
+            .unwrap();
 
-        assert_eq!(paths.load_or_new("app.apk", 0, 0).unwrap(), metadata);
+        assert_eq!(
+            paths
+                .load_or_new(SOURCE_ID, SHARE_URL, "app.apk", 0, 0)
+                .unwrap(),
+            metadata
+        );
         let raw = fs::read_to_string(&paths.metadata).unwrap();
         for forbidden in [
             "accessCode",
@@ -448,7 +545,10 @@ mod tests {
         let unknown = raw.replacen('{', "{\"unknown\":true,", 1);
         fs::write(&paths.metadata, unknown).unwrap();
         assert_eq!(
-            paths.load_or_new("app.apk", 0, 0).unwrap_err().code,
+            paths
+                .load_or_new(SOURCE_ID, SHARE_URL, "app.apk", 0, 0)
+                .unwrap_err()
+                .code,
             "metadata_corrupt"
         );
     }
@@ -460,7 +560,7 @@ mod tests {
         let mut file = paths.open_part().unwrap();
         file.write_all(b"abcdefgh").unwrap();
         file.sync_all().unwrap();
-        let mut metadata = TransferMetadata::new("app.apk".to_owned(), 0, 0);
+        let mut metadata = TransferMetadata::new(SOURCE_ID, SHARE_URL, "app.apk".to_owned(), 0, 0);
         metadata.committed_bytes = 4;
 
         assert!(paths.repair_part(&mut file, &mut metadata).unwrap());
@@ -478,7 +578,9 @@ mod tests {
         let paths = paths(directory.path());
         fs::write(&paths.metadata, b"not-json").unwrap();
 
-        let error = paths.load_or_new("app.apk", 0, 0).unwrap_err();
+        let error = paths
+            .load_or_new(SOURCE_ID, SHARE_URL, "app.apk", 0, 0)
+            .unwrap_err();
 
         assert_eq!(error.code, "metadata_corrupt");
         assert!(paths.metadata.exists());

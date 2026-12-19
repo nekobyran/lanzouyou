@@ -23,12 +23,13 @@ use crate::{
 };
 
 const USER_AGENT_VALUE: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 LanzouYOU/0.1";
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.39 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.39";
 
 #[derive(Debug, Clone)]
 pub struct Bases {
     pub pc: String,
     pub up: String,
+    pub accounts: String,
 }
 
 impl Default for Bases {
@@ -36,6 +37,7 @@ impl Default for Bases {
         Self {
             pc: "https://pc.woozooo.com".to_owned(),
             up: "https://up.woozooo.com".to_owned(),
+            accounts: "https://accounts.woozooo.com".to_owned(),
         }
     }
 }
@@ -121,6 +123,7 @@ impl HttpClient {
         Self::with_bases(
             Bases {
                 pc: base.clone(),
+                accounts: base.clone(),
                 up: base,
             },
             host,
@@ -203,6 +206,7 @@ impl HttpClient {
         url: &str,
         cookie: &str,
         form: &BTreeMap<String, String>,
+        referer: &str,
     ) -> CoreResult<ResponseData> {
         self.request(
             Method::POST,
@@ -211,7 +215,28 @@ impl HttpClient {
             RequestData::Form(form),
             RequestOptions {
                 no_redirect: true,
+                referer: Some(referer),
                 ..RequestOptions::default()
+            },
+        )
+    }
+
+    pub fn post_form_ajax_no_redirect(
+        &self,
+        url: &str,
+        cookie: &str,
+        form: &BTreeMap<String, String>,
+        referer: &str,
+    ) -> CoreResult<ResponseData> {
+        self.request(
+            Method::POST,
+            url,
+            cookie,
+            RequestData::Form(form),
+            RequestOptions {
+                no_redirect: true,
+                referer: Some(referer),
+                ajax: true,
             },
         )
     }
@@ -292,6 +317,12 @@ impl HttpClient {
                     }
                     if let Some(value) = acw::challenge_cookie(&String::from_utf8_lossy(&body))? {
                         self.store_cookie(url, &format!("acw_sc__v2={value}; Path=/"))?;
+                        if !safe_to_retry {
+                            return Err(CoreError::remote(
+                                "蓝奏云要求重新验证，请刷新后重试",
+                                false,
+                            ));
+                        }
                         if attempt < 2 {
                             continue;
                         }
@@ -354,6 +385,7 @@ impl HttpClient {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_with_progress_window(
         &self,
         url: &str,
@@ -371,16 +403,7 @@ impl HttpClient {
             let file = File::open(file_path)?;
             let length = file.metadata()?.len();
             if let Some(operation) = operation {
-                let window = progress_window.unwrap_or(UploadProgressWindow {
-                    base_bytes: 0,
-                    total_bytes: length,
-                });
-                operation.set_transfer_progress(
-                    window.base_bytes,
-                    window
-                        .total_bytes
-                        .max(window.base_bytes.saturating_add(length)),
-                );
+                initialize_upload_progress(operation, length, progress_window);
             }
             let reader = ProgressReader::new(file, operation.cloned());
             let part = multipart::Part::reader_with_length(reader, length)
@@ -631,24 +654,49 @@ impl HttpClient {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct UploadProgressWindow {
-    pub(crate) base_bytes: u64,
-    pub(crate) total_bytes: u64,
+pub(crate) enum UploadProgressWindow {
+    Sequential { base_bytes: u64, total_bytes: u64 },
+    Shared,
 }
 
-struct ProgressReader<R> {
+fn initialize_upload_progress(
+    operation: &OperationHandle,
+    length: u64,
+    window: Option<UploadProgressWindow>,
+) {
+    match window.unwrap_or(UploadProgressWindow::Sequential {
+        base_bytes: 0,
+        total_bytes: length,
+    }) {
+        UploadProgressWindow::Sequential {
+            base_bytes,
+            total_bytes,
+        } => operation.set_transfer_progress(
+            base_bytes,
+            total_bytes.max(base_bytes.saturating_add(length)),
+        ),
+        UploadProgressWindow::Shared => {}
+    }
+}
+
+pub(crate) struct ProgressReader<R> {
     inner: R,
     operation: Option<OperationHandle>,
 }
 
 impl<R> ProgressReader<R> {
-    fn new(inner: R, operation: Option<OperationHandle>) -> Self {
+    pub(crate) fn new(inner: R, operation: Option<OperationHandle>) -> Self {
         Self { inner, operation }
     }
 }
 
 impl<R: Read> Read for ProgressReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(operation) = &self.operation {
+            operation.wait_for_transfer().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::Interrupted, "operation cancelled")
+            })?;
+        }
         if self
             .operation
             .as_ref()
@@ -740,17 +788,6 @@ fn is_remote_busy(body: &[u8]) -> bool {
                 .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
         })
         == Some(4)
-}
-
-pub fn response_cookies(headers: &HeaderMap) -> String {
-    headers
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .filter_map(|header| header.to_str().ok())
-        .filter_map(|cookie| cookie.split(';').next())
-        .filter(|cookie| cookie.contains('='))
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 pub fn merge_cookie_headers(first: &str, second: &str) -> String {
@@ -856,6 +893,78 @@ mod tests {
         let client = HttpClient::for_test(base.clone()).unwrap();
         assert_eq!(client.get(&base, "", &[]).unwrap().status, 200);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn test_post_form_does_not_replay_acw_challenge() {
+        use std::io::{BufRead, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut count = 0;
+            while count < 2 && std::time::Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(value) => value,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("fixture accept failed: {error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; content_length]).unwrap();
+                count += 1;
+                let body = if count == 1 {
+                    "<script>var arg1='0123456789ABCDEF0123456789ABCDEF01234567';</script>"
+                } else {
+                    r#"{"zt":1}"#
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            count
+        });
+        let client = HttpClient::for_test(base.clone()).unwrap();
+        let result = client.post_form(
+            &base,
+            "",
+            &BTreeMap::from([
+                ("task".to_owned(), "43".to_owned()),
+                ("type".to_owned(), "1".to_owned()),
+            ]),
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests, 1,
+            "a verification challenge must not resend a management POST"
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.code, "remote_error");
+        assert!(client
+            .cookies_for_url(&base)
+            .unwrap()
+            .contains("acw_sc__v2="));
     }
 
     #[test]
@@ -1040,7 +1149,8 @@ mod tests {
         });
 
         std::thread::sleep(Duration::from_millis(25));
-        let cancelling = crate::operation::cancel("slow-download-stream-test").unwrap();
+        let cancelling =
+            crate::operation::cancel_with_preserve("slow-download-stream-test", false).unwrap();
         assert_eq!(cancelling["state"], "cancelling");
         let error = worker.join().unwrap().unwrap_err();
         assert_eq!(error.code, "cancelled");
@@ -1070,7 +1180,7 @@ mod tests {
             crate::operation::status("upload-reader-test").unwrap()["bytesTransferred"],
             3
         );
-        crate::operation::cancel("upload-reader-test").unwrap();
+        crate::operation::cancel_with_preserve("upload-reader-test", false).unwrap();
         let error = reader.read(&mut buffer).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
         operation.finish_cancelled();
@@ -1106,5 +1216,57 @@ mod tests {
 
         operation.finish_success();
         crate::operation::forget("directory-upload-window-test").unwrap();
+    }
+
+    #[test]
+    fn paused_upload_reader_waits_and_cancel_releases_it() {
+        use std::sync::mpsc;
+        let operation = crate::operation::begin(
+            Some("paused-upload-reader"),
+            crate::operation::OperationKind::Upload,
+        )
+        .unwrap()
+        .unwrap();
+        operation.pause();
+        let (send, receive) = mpsc::channel();
+        let control = operation.clone();
+        let worker = std::thread::spawn(move || {
+            let mut reader = ProgressReader::new(std::io::Cursor::new(b"content"), Some(control));
+            send.send(reader.read(&mut [0; 7]).map_err(|error| error.kind()))
+                .unwrap();
+        });
+        let premature = receive.recv_timeout(Duration::from_millis(120));
+        operation.request_cancel();
+        let result = premature
+            .as_ref()
+            .cloned()
+            .or_else(|_| receive.recv_timeout(Duration::from_secs(2)));
+        worker.join().unwrap();
+        operation.finish_cancelled();
+        crate::operation::forget("paused-upload-reader").unwrap();
+        assert!(premature.is_err(), "paused stream consumed bytes");
+        assert_eq!(
+            result.unwrap().unwrap_err(),
+            std::io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn shared_parallel_upload_keeps_progress_already_reported_by_other_parts() {
+        let operation = crate::operation::begin(
+            Some("shared-upload-progress"),
+            crate::operation::OperationKind::Upload,
+        )
+        .unwrap()
+        .unwrap();
+        operation.set_transfer_progress(4, 10);
+        initialize_upload_progress(&operation, 6, Some(UploadProgressWindow::Shared));
+        let mut reader =
+            ProgressReader::new(std::io::Cursor::new(b"content"), Some(operation.clone()));
+        assert_eq!(reader.read(&mut [0; 2]).unwrap(), 2);
+        assert_eq!(operation.status().bytes_transferred, 6);
+        assert_eq!(operation.status().total_bytes, 10);
+        operation.finish_success();
+        crate::operation::forget("shared-upload-progress").unwrap();
     }
 }

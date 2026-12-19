@@ -28,9 +28,11 @@ use serde_json::Value;
 
 use crate::{
     error::{CoreError, CoreResult},
+    http_client::UploadProgressWindow,
     icon,
     model::UploadKind,
     operation::OperationHandle,
+    premium::PremiumClient,
     session::SessionClient,
     transfer::DirectoryUploadedFile,
     validation,
@@ -325,7 +327,7 @@ where
             .collect::<Vec<_>>();
         let mut results = Vec::with_capacity(entries.len());
         for handle in handles {
-            results.extend(handle.join().unwrap_or_default());
+            results.extend(handle.join().expect("directory upload worker panicked"));
         }
         results
     })
@@ -917,6 +919,107 @@ impl DirectoryUploadBackend for SessionClient {
     }
 }
 
+impl PremiumClient {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_directory(
+        &self,
+        folder_id: &str,
+        path: &str,
+        compat_wrap: bool,
+        kind: UploadKind,
+        auto_apk_icons: bool,
+        operation: Option<&OperationHandle>,
+    ) -> CoreResult<Value> {
+        validation::id(folder_id, "folderId")?;
+        if compat_wrap {
+            return Err(CoreError::new(
+                "compat_wrap_unavailable",
+                "优享版目录上传不支持普通版兼容包尾",
+                false,
+            ));
+        }
+        if auto_apk_icons {
+            return Err(CoreError::new(
+                "auto_apk_icons_unavailable",
+                "优享版目录上传不支持自动 APK 图标",
+                false,
+            ));
+        }
+        let plan = scan_directory(Path::new(path))?;
+        let result = execute_directory_plan(self, folder_id, plan, false, kind, false, operation)?;
+        serde_json::to_value(result)
+            .map_err(|_| CoreError::new("internal_error", "目录上传结果序列化失败", false))
+    }
+}
+
+impl DirectoryUploadBackend for PremiumClient {
+    fn create_folder(&self, parent_id: &str, name: &str) -> CoreResult<String> {
+        let value = self.mkdir(parent_id, name, "")?;
+        value["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| CoreError::new("missing_folder_id", "无法确认新建目录 ID", false))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_file(
+        &self,
+        folder_id: &str,
+        path: &Path,
+        _compat_wrap: bool,
+        _kind: UploadKind,
+        operation: Option<&OperationHandle>,
+        planned_original_bytes: u64,
+        aggregate_total_bytes: u64,
+        allowed_root: &Path,
+    ) -> CoreResult<DirectoryUploadedFile> {
+        validate_file_for_upload(path, allowed_root, planned_original_bytes)?;
+        let base_bytes = aggregate_total_bytes.saturating_sub(planned_original_bytes);
+        let value = self.upload_with_progress_window(
+            folder_id,
+            path,
+            operation,
+            operation.map(|_| UploadProgressWindow::Sequential {
+                base_bytes,
+                total_bytes: aggregate_total_bytes,
+            }),
+        )?;
+        let id = value["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                CoreError::new("missing_uploaded_file_id", "无法确认上传文件 ID", false)
+            })?
+            .to_owned();
+        let uploaded_bytes = value["uploadedBytes"]
+            .as_u64()
+            .unwrap_or(planned_original_bytes);
+        Ok(DirectoryUploadedFile {
+            id,
+            original_bytes: planned_original_bytes,
+            uploaded_bytes,
+            aggregate_total_bytes: base_bytes.saturating_add(uploaded_bytes),
+        })
+    }
+
+    fn prepare_icon(&self, _source_path: &Path) -> CoreResult<PathBuf> {
+        Err(CoreError::new(
+            "auto_apk_icons_unavailable",
+            "优享版目录上传不支持自动 APK 图标",
+            false,
+        ))
+    }
+
+    fn set_icon(&self, _file_id: &str, _icon_path: &Path) -> CoreResult<()> {
+        Err(CoreError::new(
+            "fixed_icon_unavailable",
+            "优享版驱动尚未接入固定图标",
+            false,
+        ))
+    }
+}
+
 fn scan_directory(root: &Path) -> CoreResult<DirectoryPlan> {
     scan_directory_with_limits(root, DirectoryScanLimits::default())
 }
@@ -1221,6 +1324,7 @@ fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     false
 }
 
+#[cfg(any(windows, test))]
 fn is_windows_reparse_attributes(attributes: u32) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0

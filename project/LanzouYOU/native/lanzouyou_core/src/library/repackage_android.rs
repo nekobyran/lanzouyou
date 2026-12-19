@@ -45,6 +45,7 @@ use super::repackage_common::{
 
 const MANIFEST_PATH: &str = "AndroidManifest.xml";
 const RUNTIME_PATH: &str = "assets/flutter_assets/assets/runtime/library.json";
+const SEED_PATH: &str = "assets/flutter_assets/assets/runtime/catalog_seed.json";
 const LOGO_PATH: &str = "assets/flutter_assets/assets/runtime/logo.png";
 const MAX_ICON_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ICON_PIXELS: u64 = 64 * 1024 * 1024;
@@ -58,6 +59,7 @@ pub(crate) struct AndroidRepackageRequest {
     pub(crate) template_path: String,
     pub(crate) output_path: String,
     pub(crate) runtime_config: Value,
+    pub(crate) seed_path: String,
     #[serde(default)]
     pub(crate) icon_path: Option<String>,
     pub(crate) signing_identity_path: String,
@@ -111,6 +113,8 @@ pub(crate) fn repackage_android(
     ensure_identity_path_distinct(&template, &output, &signing_identity_path)?;
     let identity = validate_runtime(&request.runtime_config)?;
     let runtime_json = canonical_runtime_json(&request.runtime_config)?;
+    let seed =
+        crate::library::validate_catalog_seed_file(std::path::Path::new(&request.seed_path))?;
 
     let unsigned = temp_sibling(&output, "unsigned")?;
     let signed = temp_sibling(&output, "signed")?;
@@ -120,6 +124,7 @@ pub(crate) fn repackage_android(
         validate_apk_layout(&entries)?;
 
         entry_mut(&mut entries, RUNTIME_PATH)?.data = runtime_json;
+        entry_mut(&mut entries, SEED_PATH)?.data = seed.clone();
         let manifest = entry_mut(&mut entries, MANIFEST_PATH)?;
         manifest.data = rewrite_manifest(&manifest.data, &identity)?;
         let resources = entry_mut(&mut entries, "resources.arsc")?;
@@ -173,7 +178,7 @@ pub(crate) fn repackage_android(
                     false,
                 )
             })?;
-        verify_signed_payload(&signed, &identity, &request.runtime_config)?;
+        verify_signed_payload(&signed, &identity, &request.runtime_config, &seed)?;
 
         let bytes = fs::metadata(&signed).map_err(CoreError::io)?.len();
         commit_file(&signed, &output)?;
@@ -204,7 +209,7 @@ fn validate_apk_layout(entries: &[ArchiveEntry]) -> CoreResult<()> {
             "Android 壳模板 resources.arsc 必须保持未压缩",
         ));
     }
-    for name in [MANIFEST_PATH, RUNTIME_PATH, LOGO_PATH] {
+    for name in [MANIFEST_PATH, RUNTIME_PATH, LOGO_PATH, SEED_PATH] {
         if !entries
             .iter()
             .any(|entry| entry.name == name && !entry.is_dir)
@@ -658,6 +663,7 @@ fn verify_signed_payload(
     path: &Path,
     identity: &RuntimeIdentity,
     runtime: &Value,
+    seed: &[u8],
 ) -> CoreResult<()> {
     let mut entries = read_archive(path)?;
     let manifest = read_manifest_identity(&entry_mut(&mut entries, MANIFEST_PATH)?.data)?;
@@ -673,6 +679,9 @@ fn verify_signed_payload(
         .map_err(|_| CoreError::parse("签名后运行时配置已损坏"))?;
     if &actual != runtime {
         return Err(CoreError::parse("签名后运行时配置读回不一致"));
+    }
+    if entry_mut(&mut entries, SEED_PATH)?.data != seed {
+        return Err(CoreError::parse("目录种子读回不一致"));
     }
     let resources = entry_mut(&mut entries, "resources.arsc")?;
     let table = ResTable::try_from(resources.data.as_slice())
@@ -857,9 +866,13 @@ mod tests {
 
     use super::*;
 
+    fn seed_file(path: &Path) {
+        fs::write(path, br#"{"version":1,"selectedRootIds":["fixture"],"recommendedRootIds":[],"rules":{"version":2,"sources":[{"v":2,"id":"fixture","kind":0,"title":"Fixture","url":"https://www.lanzoux.com/bfixture","password":"fixture-code","searchable":true}]},"builtinRootIds":[],"categories":[],"nodeLabels":[],"repositories":[]}"#).unwrap();
+    }
+
     fn runtime() -> Value {
         serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "identity": {
                 "projectId": "offline_library",
                 "displayName": "离线软件库",
@@ -875,14 +888,8 @@ mod tests {
                 "logoAsset": "assets/runtime/logo.png",
                 "themeMode": "system"
             },
-            "sources": [{
-                "sourceId": "source-1",
-                "title": "软件库",
-                "shareUrl": "https://www.lanzouw.com/b123",
-                "password": "secret",
-                "searchable": true,
-                "recommended": true
-            }],
+            "home": {"visible":true,"splashImage":"","splashText":"","carouselImages":[],"announcementUrl":"","webPages":[]},
+            "catalogSeedAsset": "assets/runtime/catalog_seed.json",
             "features": {
                 "browse": true,
                 "search": true,
@@ -988,6 +995,8 @@ mod tests {
         writer.write_all(&resources).unwrap();
         writer.start_file(RUNTIME_PATH, deflated).unwrap();
         writer.write_all(b"{}").unwrap();
+        writer.start_file(SEED_PATH, deflated).unwrap();
+        writer.write_all(b"{}").unwrap();
         writer.start_file(LOGO_PATH, deflated).unwrap();
         writer.write_all(b"old logo").unwrap();
         for (path, side) in icons {
@@ -1041,11 +1050,16 @@ mod tests {
     #[test]
     fn test_android_repackage_roundtrip_rewrites_manifest_assets_aligns_and_signs() {
         let temp = tempdir().unwrap();
+        let seed = temp.path().join("catalog_seed.json");
+        seed_file(&seed);
         let template = temp.path().join("template.apk");
         let output = temp.path().join("custom.apk");
         let icon = temp.path().join("icon.png");
         let identity = temp.path().join("private/identity.bin");
         write_template(&template);
+        let mut missing_seed = read_archive(&template).unwrap();
+        missing_seed.retain(|entry| entry.name != SEED_PATH);
+        assert!(validate_apk_layout(&missing_seed).is_err());
         DynamicImage::new_rgba8(64, 32)
             .save_with_format(&icon, image::ImageFormat::Png)
             .unwrap();
@@ -1054,6 +1068,7 @@ mod tests {
             template_path: template.to_string_lossy().into_owned(),
             output_path: output.to_string_lossy().into_owned(),
             runtime_config: runtime(),
+            seed_path: seed.to_string_lossy().into_owned(),
             icon_path: Some(icon.to_string_lossy().into_owned()),
             signing_identity_path: identity.to_string_lossy().into_owned(),
         })
@@ -1066,6 +1081,13 @@ mod tests {
         Apk::new(output.clone()).unwrap().verify().unwrap();
 
         let mut archive = ZipArchive::new(File::open(output).unwrap()).unwrap();
+        let mut seed_bytes = Vec::new();
+        archive
+            .by_name(SEED_PATH)
+            .unwrap()
+            .read_to_end(&mut seed_bytes)
+            .unwrap();
+        assert_eq!(seed_bytes, fs::read(&seed).unwrap());
         assert!(archive.by_name("META-INF/MANIFEST.MF").is_err());
         assert!(archive.by_name("META-INF/services/keep.txt").is_ok());
         let mut manifest_bytes = Vec::new();
@@ -1124,14 +1146,22 @@ mod tests {
         if !template.is_file() || !icon.is_file() {
             return;
         }
+        let mut template_archive = ZipArchive::new(File::open(&template).unwrap()).unwrap();
+        if template_archive.by_name(SEED_PATH).is_err() {
+            return;
+        }
+        drop(template_archive);
 
         let temp = tempdir().unwrap();
+        let seed = temp.path().join("catalog_seed.json");
+        seed_file(&seed);
         let output = temp.path().join("real-shell-custom.apk");
         let identity = temp.path().join("private/android-signing.json");
         let result = repackage_android(AndroidRepackageRequest {
             template_path: template.to_string_lossy().into_owned(),
             output_path: output.to_string_lossy().into_owned(),
             runtime_config: runtime(),
+            seed_path: seed.to_string_lossy().into_owned(),
             icon_path: Some(icon.to_string_lossy().into_owned()),
             signing_identity_path: identity.to_string_lossy().into_owned(),
         })

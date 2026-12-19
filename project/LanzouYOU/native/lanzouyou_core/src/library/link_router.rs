@@ -160,10 +160,7 @@ fn is_url_character(character: char) -> bool {
 }
 
 fn trim_sentence_punctuation(text: &str, start: usize, mut end: usize) -> usize {
-    loop {
-        let Some(character) = text[start..end].chars().next_back() else {
-            break;
-        };
+    while let Some(character) = text[start..end].chars().next_back() {
         let trim = matches!(
             character,
             '.' | ','
@@ -249,23 +246,23 @@ mod tests {
 
     #[test]
     fn test_tokenizer_separates_chinese_and_reports_utf16_offsets() {
-        let text = "😀前缀https://www.lanzouw.com/b00abc中文";
+        let text = "😀前缀https://www.lanzoux.com/b00abc中文";
 
         let tokens = tokenize_links(text).unwrap();
 
         assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].text, "https://www.lanzouw.com/b00abc");
+        assert_eq!(tokens[0].text, "https://www.lanzoux.com/b00abc");
         assert_eq!(tokens[0].start_utf16, 4);
         assert_eq!(tokens[0].end_utf16, 34);
         assert_eq!(tokens[0].kind, LinkKind::LanzouShare);
         assert_eq!(
             tokens[0].canonical_url.as_deref(),
-            Some("https://www.lanzouw.com/b00abc")
+            Some("https://www.lanzoux.com/b00abc")
         );
     }
 
     #[test]
-    fn test_tokenizer_canonicalizes_legacy_and_fullwidth_lanzou_domains() {
+    fn test_tokenizer_normalizes_scheme_and_dots_without_collapsing_trusted_origin() {
         let tokens = tokenize_links(
             "旧源 http://pan.lanzoux.com/i-old，新源 https://www。lanzouq．com/i-new。",
         )
@@ -277,11 +274,11 @@ mod tests {
             .all(|token| token.kind == LinkKind::LanzouShare));
         assert_eq!(
             tokens[0].canonical_url.as_deref(),
-            Some("https://www.lanzouw.com/i-old")
+            Some("https://pan.lanzoux.com/i-old")
         );
         assert_eq!(
             tokens[1].canonical_url.as_deref(),
-            Some("https://www.lanzouw.com/i-new")
+            Some("https://www.lanzouq.com/i-new")
         );
     }
 
@@ -312,10 +309,10 @@ mod tests {
     fn test_tokenizer_blocks_lanzou_lookalikes_and_unsafe_authorities() {
         let text = [
             "https://evil-lanzouw.com/b1",
-            "https://www.lanzouw.com.evil.example/b1",
+            "https://www.lanzoux.com.evil.example/b1",
             "https://user@www.lanzouw.com/b1",
-            "https://www.lanzouw.com:443/b1",
-            "https://www.lanzouw.com./b1",
+            "https://www.lanzoux.com:443/b1",
+            "https://www.lanzoux.com./b1",
             "https://xn--evil-9za.lanzouq.com/b1",
         ]
         .join(" ");
@@ -330,13 +327,13 @@ mod tests {
     #[test]
     fn test_tokenizer_trims_sentence_punctuation_and_keeps_url_query_fragment() {
         let tokens =
-            tokenize_links("看(https://example.com/a?q=1#part)，再看 https://www.lanzouw.com/b1。")
+            tokenize_links("看(https://example.com/a?q=1#part)，再看 https://www.lanzoux.com/b1。")
                 .unwrap();
 
         assert_eq!(tokens.len(), 2);
         assert_eq!(tokens[0].text, "https://example.com/a?q=1#part");
         assert_eq!(tokens[0].kind, LinkKind::External);
-        assert_eq!(tokens[1].text, "https://www.lanzouw.com/b1");
+        assert_eq!(tokens[1].text, "https://www.lanzoux.com/b1");
     }
 
     #[test]
@@ -364,7 +361,7 @@ mod tests {
 
     #[test]
     fn test_route_link_applies_preference_only_to_trusted_lanzou_share() {
-        let tokens = tokenize_links("https://www.lanzouw.com/b1 https://example.com/").unwrap();
+        let tokens = tokenize_links("https://www.lanzoux.com/b10 https://example.com/").unwrap();
         let share = &tokens[0];
         let external = &tokens[1];
 

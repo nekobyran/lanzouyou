@@ -1,7 +1,7 @@
 use reqwest::{
     header::{
-        HeaderMap, HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, IF_RANGE, RANGE,
+        HeaderMap, HeaderValue, ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_ENCODING,
+        CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, RANGE,
     },
     StatusCode,
 };
@@ -43,6 +43,8 @@ pub(crate) struct RangeResponse {
     pub action: RangeResponseAction,
     pub validator: EntityValidator,
     pub expected_body_bytes: Option<u64>,
+    pub content_disposition: Option<String>,
+    pub content_type: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +62,9 @@ pub(crate) struct RangeTransferResult {
     pub total_bytes: Option<u64>,
     pub validator: EntityValidator,
     pub restarted: bool,
+    pub final_url: String,
+    pub content_disposition: Option<String>,
+    pub content_type: Option<String>,
 }
 
 pub(crate) fn inspect_range_response(
@@ -87,6 +92,8 @@ pub(crate) fn inspect_range_response(
                 action: RangeResponseAction::AlreadyComplete,
                 validator: EntityValidator::from_headers(headers, Some(total))?,
                 expected_body_bytes: Some(0),
+                content_disposition: optional_header_text(headers, CONTENT_DISPOSITION),
+                content_type: optional_header_text(headers, CONTENT_TYPE),
             });
         }
         return Err(range_invalid("Range 416 响应与本地断点不一致"));
@@ -110,6 +117,8 @@ pub(crate) fn inspect_range_response(
             },
             validator,
             expected_body_bytes: body_bytes,
+            content_disposition: optional_header_text(headers, CONTENT_DISPOSITION),
+            content_type: optional_header_text(headers, CONTENT_TYPE),
         });
     }
     if status != StatusCode::PARTIAL_CONTENT {
@@ -147,6 +156,8 @@ pub(crate) fn inspect_range_response(
         },
         validator,
         expected_body_bytes: Some(expected),
+        content_disposition: optional_header_text(headers, CONTENT_DISPOSITION),
+        content_type: optional_header_text(headers, CONTENT_TYPE),
     })
 }
 
@@ -252,6 +263,20 @@ fn header_text(headers: &HeaderMap, name: reqwest::header::HeaderName) -> CoreRe
                 .map_err(|_| range_invalid("下载响应头不是有效文本"))
         })
         .transpose()
+}
+
+/// Naming hints are advisory: an unreadable header must never fail a payload
+/// download, so this variant degrades to `None` instead of an error.
+fn optional_header_text(
+    headers: &HeaderMap,
+    name: reqwest::header::HeaderName,
+) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 fn range_invalid(message: &str) -> CoreError {

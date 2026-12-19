@@ -15,10 +15,8 @@ use serde::Serialize;
 #[path = "search_journal.rs"]
 mod search_journal;
 
-const MAX_SEARCH_RESULTS: usize = 50_000;
+pub(crate) const MAX_SEARCH_RESULTS: usize = 50_000;
 const MAX_LIBRARY_SOURCES: usize = 4_096;
-const MAX_SEARCH_FOLDERS: usize = 10_000;
-const MAX_DIRECTORY_PAGES: u32 = 100;
 const DIRECTORY_PAGE_SIZE: usize = 50;
 
 const SEARCH_NETWORK_BUDGET: Duration = Duration::from_secs(12);
@@ -52,6 +50,78 @@ struct SearchPhaseResult {
     title: Option<String>,
     items: Vec<LibraryItem>,
     error: Option<CoreError>,
+}
+
+/// Warm index rows for every source, already published once in global rank
+/// order. Each source keeps its own slice so the final merge sees the same
+/// cache-first result set without re-publishing.
+struct WarmIndexBatch {
+    by_source: Vec<Option<search_index::SearchIndexSnapshot>>,
+}
+
+/// Keep one best owner per URL while collecting at most the supported result
+/// count. The winning row's original position breaks equal-rank ties.
+#[derive(Default)]
+struct RankedSearchItems {
+    positions: HashMap<String, usize>,
+    rows: Vec<(usize, LibraryItem)>,
+    next_position: usize,
+}
+
+fn search_rank(item: &LibraryItem) -> (u8, i32, u32) {
+    if item.indexed {
+        let (rank, depth) = item.sort_key();
+        (0, rank, depth)
+    } else {
+        (1, 0, 0)
+    }
+}
+
+impl RankedSearchItems {
+    fn insert(&mut self, item: LibraryItem, policy: &SecurityPolicy) -> CoreResult<()> {
+        let position = self.next_position;
+        self.next_position += 1;
+        let key = search_item_key(&item, policy);
+        if let Some(&index) = self.positions.get(&key) {
+            if search_rank(&item) < search_rank(&self.rows[index].1) {
+                self.rows[index] = (position, item);
+            }
+        } else {
+            if self.rows.len() == MAX_SEARCH_RESULTS {
+                return Err(CoreError::remote("搜索结果超过 50000 条，停止收集", false));
+            }
+            self.positions.insert(key, self.rows.len());
+            self.rows.push((position, item));
+        }
+        Ok(())
+    }
+
+    /// Static index rows only fill gaps: a warm cache or live network row for
+    /// the same URL keeps its identity and rank.
+    fn insert_if_absent(
+        &mut self,
+        item: LibraryItem,
+        policy: &SecurityPolicy,
+    ) -> CoreResult<()> {
+        let key = search_item_key(&item, policy);
+        if self.positions.contains_key(&key) {
+            return Ok(());
+        }
+        if self.rows.len() == MAX_SEARCH_RESULTS {
+            return Err(CoreError::remote("搜索结果超过 50000 条，停止收集", false));
+        }
+        let position = self.next_position;
+        self.next_position += 1;
+        self.positions.insert(key, self.rows.len());
+        self.rows.push((position, item));
+        Ok(())
+    }
+
+    fn finish(mut self) -> Vec<LibraryItem> {
+        self.rows
+            .sort_by_key(|(position, item)| (search_rank(item), *position));
+        self.rows.into_iter().map(|(_, item)| item).collect()
+    }
 }
 
 struct SourcePublicationProgress {
@@ -97,12 +167,19 @@ struct SourceSchedule {
     waiting: VecDeque<usize>,
     ready: VecDeque<(usize, SearchPhase)>,
     active_sources: usize,
-    max_active_sources: usize,
+    active_capacity: usize,
+    target_active_sources: usize,
+    started_at: Instant,
+    completed_sources: usize,
+    completed_phases: usize,
+    failed_phases: usize,
+    directory_successes: usize,
     finished: bool,
 }
 
 impl SourceSchedule {
     fn new(source_count: usize, max_active_sources: usize) -> Self {
+        let capacity = max_active_sources.clamp(1, source_count.max(1));
         let mut schedule = Self {
             entries: (0..source_count)
                 .map(|_| SourceScheduleEntry::new())
@@ -110,11 +187,69 @@ impl SourceSchedule {
             waiting: (0..source_count).collect(),
             ready: VecDeque::new(),
             active_sources: 0,
-            max_active_sources: max_active_sources.clamp(1, source_count.max(1)),
+            active_capacity: capacity,
+            target_active_sources: 1,
+            started_at: Instant::now(),
+            completed_sources: 0,
+            completed_phases: 0,
+            failed_phases: 0,
+            directory_successes: 0,
             finished: false,
         };
         schedule.refill_active();
         schedule
+    }
+
+    fn planned_active_target(&self) -> usize {
+        self.planned_active_target_for_processors(crate::parallelism::device_parallelism())
+    }
+
+    fn planned_active_target_for_processors(&self, processors: usize) -> usize {
+        let capacity = self.active_capacity.max(1).min(self.entries.len().max(1));
+
+        let processors = processors.max(1);
+        let elapsed = self.started_at.elapsed();
+        let elapsed_millis = elapsed.as_millis().max(1) as f64;
+        let has_directory_signal = self.directory_successes > 0;
+        let network_discovery = if has_directory_signal {
+            capacity as f64
+        } else {
+            (capacity as f64).sqrt()
+        };
+        let mut discovery_width = ((processors as f64) * network_discovery).sqrt();
+        if has_directory_signal {
+            discovery_width += (processors as f64).sqrt() + (capacity as f64).sqrt();
+        }
+        let device_warmup = (discovery_width.ceil() as usize).clamp(1, capacity);
+        if elapsed < Duration::from_millis(350) {
+            return device_warmup;
+        }
+        let observed = self
+            .completed_sources
+            .saturating_add(self.failed_phases / 2);
+        let backlog = self.entries.len().saturating_sub(self.completed_sources);
+        let fail_ratio = self.failed_phases as f64 / self.completed_phases.max(1) as f64;
+        let health = 1.0 / (1.0 + fail_ratio.min(1.0) * 1.6);
+        let backlog_explore = ((backlog.min(capacity) as f64) * health).ceil().max(1.0) as usize;
+        if observed == 0 {
+            return backlog_explore
+                .max((device_warmup / 2).max(2))
+                .min(capacity);
+        }
+        let per_second = observed as f64 * 1_000.0 / elapsed_millis;
+        let directory_signal = if has_directory_signal { 1.18 } else { 0.82 };
+        let latency_window = elapsed.as_secs_f64().clamp(0.55, 1.45);
+        let throughput_target =
+            (per_second * latency_window * directory_signal * health).ceil() as usize;
+        let mut target = backlog_explore.max(throughput_target);
+        if has_directory_signal {
+            target = target.max(((device_warmup as f64) * 0.75).ceil() as usize);
+        }
+        target.clamp(1, capacity)
+    }
+
+    fn refresh_active_target(&mut self) {
+        self.target_active_sources = self.planned_active_target();
     }
 
     fn phase_index(phase: SearchPhase) -> usize {
@@ -135,7 +270,8 @@ impl SourceSchedule {
     }
 
     fn refill_active(&mut self) {
-        while self.active_sources < self.max_active_sources {
+        self.refresh_active_target();
+        while self.active_sources < self.target_active_sources {
             let Some(source_index) = self.waiting.pop_front() else {
                 break;
             };
@@ -180,29 +316,47 @@ impl SourceSchedule {
         true
     }
 
-    fn complete_phase(&mut self, source_index: usize, phase: SearchPhase) -> CoreResult<bool> {
-        let Some(entry) = self.entries.get_mut(source_index) else {
-            return Err(CoreError::new(
-                "internal_error",
-                "软件源调度索引无效",
-                false,
-            ));
+    fn complete_phase(
+        &mut self,
+        source_index: usize,
+        phase: SearchPhase,
+        failed: bool,
+        item_count: usize,
+    ) -> CoreResult<bool> {
+        let source_complete = {
+            let Some(entry) = self.entries.get_mut(source_index) else {
+                return Err(CoreError::new(
+                    "internal_error",
+                    "软件源调度索引无效",
+                    false,
+                ));
+            };
+            let phase_index = Self::phase_index(phase);
+            if entry.phases[phase_index] != PhaseScheduleState::InFlight {
+                return Err(CoreError::new(
+                    "internal_error",
+                    "软件源调度阶段状态无效",
+                    false,
+                ));
+            }
+            entry.phases[phase_index] = PhaseScheduleState::Done;
+            entry.complete()
         };
-        let phase_index = Self::phase_index(phase);
-        if entry.phases[phase_index] != PhaseScheduleState::InFlight {
-            return Err(CoreError::new(
-                "internal_error",
-                "软件源调度阶段状态无效",
-                false,
-            ));
+        self.completed_phases = self.completed_phases.saturating_add(1);
+        if failed {
+            self.failed_phases = self.failed_phases.saturating_add(1);
         }
-        entry.phases[phase_index] = PhaseScheduleState::Done;
-        let source_complete = entry.complete();
-        if source_complete && entry.active {
-            entry.active = false;
-            self.active_sources = self.active_sources.saturating_sub(1);
-            self.refill_active();
+        if phase == SearchPhase::Directory && !failed && item_count > 0 {
+            self.directory_successes = self.directory_successes.saturating_add(1);
         }
+        if source_complete {
+            self.completed_sources = self.completed_sources.saturating_add(1);
+            if self.entries[source_index].active {
+                self.entries[source_index].active = false;
+                self.active_sources = self.active_sources.saturating_sub(1);
+            }
+        }
+        self.refill_active();
         Ok(source_complete)
     }
 
@@ -266,10 +420,10 @@ struct GlobalSearchExecutor {
 }
 
 impl GlobalSearchExecutor {
-    fn new() -> Self {
+    fn new(device_capacity: usize) -> Self {
         let (sender, receiver) = std::sync::mpsc::channel::<GlobalSearchTask>();
         let receiver = Arc::new(Mutex::new(receiver));
-        let worker_count = crate::parallelism::network_worker_capacity();
+        let worker_count = device_capacity.min(crate::parallelism::MAX_SEARCH_WORKERS);
         for worker_index in 0..worker_count {
             let receiver = receiver.clone();
             thread::Builder::new()
@@ -303,7 +457,8 @@ impl GlobalSearchExecutor {
     }
 }
 
-static GLOBAL_SEARCH_EXECUTOR: Lazy<GlobalSearchExecutor> = Lazy::new(GlobalSearchExecutor::new);
+static GLOBAL_SEARCH_EXECUTOR: Lazy<GlobalSearchExecutor> =
+    Lazy::new(|| GlobalSearchExecutor::new(crate::parallelism::search_workers(usize::MAX)));
 
 struct SharedSourceSchedule {
     state: Mutex<SourceSchedule>,
@@ -452,7 +607,12 @@ where
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .complete_phase(result.source_index, result.phase)?;
+                    .complete_phase(
+                        result.source_index,
+                        result.phase,
+                        result.error.is_some(),
+                        result.items.len(),
+                    )?;
                 if let Err(error) = observe(&result, source_complete) {
                     shared
                         .state
@@ -482,6 +642,7 @@ where
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             schedule.rotate_due(rotation_delay, Instant::now());
+            schedule.refill_active();
         }
         outstanding += submit_ready_phases(
             &shared,
@@ -512,14 +673,16 @@ use crate::error::{CoreError, CoreResult};
 use crate::operation::{self, OperationHandle, OperationKind, OperationState, OperationStatus};
 
 use super::{
-    api::PageState,
     browse::{validate_source, Browser},
+    matching::{self, SearchQuery},
     model::{
         LibraryItem, LibrarySearchOptions, LibrarySearchResult, LibrarySource, LibrarySourceStatus,
     },
     rate_limit::RateLimiter,
+    search_index,
     security::sanitize_access_code_error,
     session::LibraryTransport,
+    static_index,
     url::{parse_folder_target, validate_page_url, SecurityPolicy},
 };
 use search_journal::{
@@ -751,6 +914,7 @@ pub(crate) struct IncrementalSearchForget {
     pub(crate) forgotten: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_incremental_search(
     operation_id: &str,
     query: String,
@@ -926,8 +1090,11 @@ fn search_inner(
     if let Some(operation) = &operation {
         operation.check_cancelled()?;
     }
-    let query = query.trim().to_owned();
-    if query.is_empty() || query.chars().count() > 100 || query.chars().any(char::is_control) {
+    let trimmed_query = matching::java_trim(&query);
+    if trimmed_query.is_empty()
+        || trimmed_query.chars().count() > 100
+        || trimmed_query.chars().any(matching::invalid_query_control)
+    {
         return Err(CoreError::invalid("搜索关键词必须为 1-100 个有效字符"));
     }
     if sources.is_empty() || sources.len() > MAX_LIBRARY_SOURCES {
@@ -938,7 +1105,8 @@ fn search_inner(
     let mut source_ids = HashSet::new();
     for source in sources {
         validate_source(&source)?;
-        if source_ids.insert(source.source_id.clone()) {
+        let scope = search_folder_key(&source.share_url, &policy);
+        if source_ids.insert((source.source_id.clone(), scope)) {
             unique_sources.push(source);
         }
     }
@@ -946,22 +1114,22 @@ fn search_inner(
         operation.set_total_units(unique_sources.len());
         operation.check_cancelled()?;
     }
-    if query.chars().count() == 1 {
-        let folded_query = query.to_lowercase();
+    if trimmed_query.chars().count() == 1 {
+        let folded_query = trimmed_query.to_lowercase();
+        let mut seen_source_ids = HashSet::new();
         let sources = unique_sources
             .iter()
             .filter_map(|source| {
                 let title = source_fallback_title(source);
-                title
-                    .to_lowercase()
-                    .contains(&folded_query)
-                    .then_some(LibrarySourceStatus {
-                        source_id: source.source_id.clone(),
-                        title,
-                        found: 0,
-                        error_code: None,
-                        error: None,
-                    })
+                (title.to_lowercase().contains(&folded_query)
+                    && seen_source_ids.insert(source.source_id.clone()))
+                .then_some(LibrarySourceStatus {
+                    source_id: source.source_id.clone(),
+                    title,
+                    found: 0,
+                    error_code: None,
+                    error: None,
+                })
             })
             .collect::<Vec<_>>();
         if let Some(publisher) = &publisher {
@@ -988,27 +1156,64 @@ fn search_inner(
         });
     }
     let mut progress_urls = HashSet::new();
+    // Preload every warm index slot once, before any phase job runs. The whole
+    // batch is published in global rank order so the incremental consumer and
+    // the final merge see the same cache-first ordering.
+    let warm_batch = Arc::new(preload_warm_index(
+        &unique_sources,
+        &query,
+        &options,
+        &policy,
+        operation.as_ref(),
+        publisher.as_deref(),
+    )?);
+    // Static index rows never touch the network. They are published once in
+    // rank order after the warm cache batch, so the incremental consumer sees
+    // the same priority (cache, then static, then fresh) as the final merge.
+    let static_items = if options.index_enabled() {
+        static_index::search_selected(
+            &options.index_storage_root,
+            &query,
+            options.fuzzy_level,
+            &unique_sources,
+            &policy,
+        )
+    } else {
+        Vec::new()
+    };
+    if let Some(publisher) = &publisher {
+        if !static_items.is_empty() {
+            publisher.publish_items(&static_items)?;
+        }
+    }
     let runner_query = query.clone();
     let runner_options = options.clone();
     let runner_policy = policy.clone();
     let runner_limiter = limiter.clone();
     let runner_operation = operation.clone();
     let runner_publisher = publisher.clone();
+    let runner_warm = warm_batch.clone();
     let runner: SearchPhaseRunner = Arc::new(move |job| {
         search_phase(
             job,
-            &runner_query,
-            &runner_options,
+            (&runner_query, &runner_options),
             runner_policy.clone(),
             runner_limiter.clone(),
             runner_operation.clone(),
             runner_publisher.clone(),
+            &runner_warm,
         )
     });
     let mut source_progress = HashMap::<String, SourcePublicationProgress>::new();
+    let mut remaining_scopes = HashMap::<String, usize>::new();
+    for source in &unique_sources {
+        *remaining_scopes
+            .entry(source.source_id.clone())
+            .or_default() += 1;
+    }
     let phase_results = run_search_phase_jobs(
         &unique_sources,
-        crate::parallelism::network_workers(unique_sources.len()),
+        crate::parallelism::search_workers(unique_sources.len()),
         Duration::ZERO,
         operation.as_ref(),
         runner,
@@ -1051,13 +1256,28 @@ fn search_inner(
                         .map(|item| search_item_key(item, &policy)),
                 );
                 match result.phase {
-                    SearchPhase::Api => progress.api_error = result.error.clone(),
-                    SearchPhase::Directory => progress.directory_error = result.error.clone(),
+                    SearchPhase::Api => {
+                        if result.error.is_some() {
+                            progress.api_error = result.error.clone();
+                        }
+                    }
+                    SearchPhase::Directory => {
+                        if result.error.is_some() {
+                            progress.directory_error = result.error.clone();
+                        }
+                    }
                 }
                 if source_complete {
+                    let remaining = remaining_scopes
+                        .get_mut(&result.source_id)
+                        .expect("known source");
+                    *remaining -= 1;
+                }
+                if source_complete && remaining_scopes[&result.source_id] == 0 {
                     let error = select_source_error(
                         progress.api_error.as_ref(),
                         progress.directory_error.as_ref(),
+                        options.directory_enabled(),
                     );
                     publisher.publish_source(SearchSourceUpdate {
                         source_id: result.source_id.clone(),
@@ -1078,26 +1298,66 @@ fn search_inner(
         },
     )?;
     check_cancelled(operation.as_ref())?;
-    merge_phase_results(unique_sources, phase_results, &policy)
+    merge_phase_results(
+        unique_sources,
+        phase_results,
+        static_items,
+        &policy,
+        options.directory_enabled(),
+    )
 }
 
-fn append_unique(
-    output: &mut Vec<LibraryItem>,
-    seen: &mut HashSet<String>,
-    items: Vec<LibraryItem>,
+/// Read every source's warm slot in one pass and publish the merged batch in
+/// global rank order. Returns the per-source slices the phase jobs reuse so a
+/// warm source never opens a Browser or re-publishes duplicates.
+fn preload_warm_index(
+    sources: &[LibrarySource],
+    query: &str,
+    options: &LibrarySearchOptions,
     policy: &SecurityPolicy,
-) -> CoreResult<usize> {
-    let mut fresh = 0usize;
-    for item in items {
-        if seen.insert(search_item_key(&item, policy)) {
-            output.push(item);
-            fresh += 1;
-            if output.len() > MAX_SEARCH_RESULTS {
-                return Err(CoreError::remote("搜索结果超过 50000 条，停止收集", false));
+    operation: Option<&OperationHandle>,
+    publisher: Option<&IncrementalPublisher>,
+) -> CoreResult<WarmIndexBatch> {
+    let mut batch = WarmIndexBatch {
+        by_source: vec![None; sources.len()],
+    };
+    if !options.index_enabled() {
+        return Ok(batch);
+    }
+    let Some(store) = open_index_store(options) else {
+        return Ok(batch);
+    };
+    let prepared = search_index::index_query(query);
+    let snapshots = match store.lookup(
+        &prepared,
+        sources,
+        options.recursive_folders,
+        options.fuzzy_level,
+        policy,
+        operation,
+        search_index::now_ms(),
+    ) {
+        Ok(snapshots) => snapshots,
+        Err(_) => {
+            check_cancelled(operation)?;
+            return Ok(batch);
+        }
+    };
+    let mut ranked = RankedSearchItems::default();
+    for (index, snapshot) in snapshots.into_iter().enumerate() {
+        check_cancelled(operation)?;
+        if let Some(snapshot) = snapshot {
+            for item in &snapshot.items {
+                ranked.insert(item.clone(), policy)?;
             }
+            batch.by_source[index] = Some(snapshot);
         }
     }
-    Ok(fresh)
+    let all = ranked.finish();
+    if let Some(publisher) = publisher {
+        publisher.publish_items(&all)?;
+    }
+    Ok(batch)
 }
 
 #[cfg(test)]
@@ -1156,19 +1416,99 @@ fn source_fallback_title(source: &LibrarySource) -> String {
 
 fn search_phase(
     job: SearchPhaseJob,
-    query: &str,
-    options: &LibrarySearchOptions,
+    request: (&str, &LibrarySearchOptions),
     policy: SecurityPolicy,
     limiter: Arc<RateLimiter>,
     operation: Option<OperationHandle>,
     publisher: Option<Arc<IncrementalPublisher>>,
+    warm: &WarmIndexBatch,
 ) -> SearchPhaseResult {
+    let (query, options) = request;
     let source = job.source;
     let source_id = source.source_id.clone();
     let fallback_title = source_fallback_title(&source);
+    let prepared = matching::SearchQuery::new(query);
+    let empty_phase =
+        |source_index: usize, phase: SearchPhase, source_id: String| SearchPhaseResult {
+            source_index,
+            phase,
+            source_id,
+            fallback_title: fallback_title.clone(),
+            title: None,
+            items: Vec::new(),
+            error: None,
+        };
+    // modeMask drives real scheduling. Directory and index are independent
+    // bits: mask 5 (API + index) still reads the cache but never opens a
+    // Browser. The directory phase is empty only when both bits are unset.
+    if job.phase == SearchPhase::Directory
+        && !options.directory_enabled()
+        && !options.index_enabled()
+    {
+        return empty_phase(job.source_index, job.phase, source_id);
+    }
+    if job.phase == SearchPhase::Api && !options.api_enabled() {
+        return empty_phase(job.source_index, job.phase, source_id);
+    }
+    // The source search API has no folderId parameter and always searches the
+    // whole source. A virtual child can only use its own directory or index.
+    if job.phase == SearchPhase::Api && !parse_folder_target(&source.share_url).folder_id.is_empty()
+    {
+        let has_warm_scope = warm
+            .by_source
+            .get(job.source_index)
+            .and_then(Option::as_ref)
+            .is_some_and(|snapshot| snapshot.complete);
+        let mut result = empty_phase(job.source_index, job.phase, source_id);
+        if !options.directory_enabled() && !has_warm_scope {
+            result.error = Some(CoreError::new(
+                "search_scope_unsupported",
+                "源内搜索 API 不支持限定子目录，请启用目录搜索或使用已有索引",
+                false,
+            ));
+        }
+        return result;
+    }
+    if job.phase == SearchPhase::Directory {
+        // Warm hits were already read and published in one global batch; reuse
+        // the slice instead of touching the store or the network again.
+        if let Some(Some(snapshot)) = warm.by_source.get(job.source_index) {
+            if snapshot.complete || !options.directory_enabled() {
+                return SearchPhaseResult {
+                    source_index: job.source_index,
+                    phase: job.phase,
+                    source_id,
+                    fallback_title,
+                    title: Some(snapshot.title.clone()),
+                    items: snapshot.items.clone(),
+                    error: None,
+                };
+            }
+        }
+        // Index miss with the directory bit unset: answer "no persisted hit"
+        // and stop. Never fall through to a network walk here.
+        if !options.directory_enabled() {
+            return empty_phase(job.source_index, job.phase, source_id);
+        }
+    }
     let has_access_code = !source.password.is_empty();
     let source_template = source.clone();
-    let mut items = Vec::new();
+    let mut items = if job.phase == SearchPhase::Directory {
+        warm.by_source
+            .get(job.source_index)
+            .and_then(Option::as_ref)
+            .map(|snapshot| snapshot.items.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    // Raw listing of the directory walk, kept separately from the query hit
+    // set so a complete walk can publish a full index instead of a subset.
+    let mut raw_entries: Vec<search_index::IndexEntry> = Vec::new();
+    // Whether the directory walk reached its natural end. Only `Some(true)`
+    // may publish a full index; a stalled loop that aborted, a failed child
+    // folder and a bounded scan all report something else.
+    let mut directory_complete = None;
     let result = (|| -> CoreResult<String> {
         check_cancelled(operation.as_ref())?;
         let mut browser = Browser::open_with_constraints(
@@ -1180,11 +1520,14 @@ fn search_phase(
         )?;
         check_cancelled(operation.as_ref())?;
         let title = browser.source_title().to_owned();
-        let mut seen = HashSet::new();
+        let mut seen = items
+            .iter()
+            .map(|item| search_item_key(item, &policy))
+            .collect();
         match job.phase {
             SearchPhase::Api => search_remote_fast_path(
                 &mut browser,
-                query,
+                &prepared,
                 options,
                 &policy,
                 operation.as_ref(),
@@ -1192,32 +1535,58 @@ fn search_phase(
                 &mut seen,
                 publisher.as_deref(),
             )?,
-            SearchPhase::Directory => search_directory_tree(
-                &source_template,
-                &mut browser,
-                query,
-                options,
-                &policy,
-                limiter,
-                operation.as_ref(),
-                &mut items,
-                &mut seen,
-                publisher.as_deref(),
-            )?,
+            SearchPhase::Directory => {
+                let complete = search_directory_tree(
+                    &source_template,
+                    &mut browser,
+                    &prepared,
+                    options,
+                    &policy,
+                    limiter,
+                    operation.as_ref(),
+                    &mut items,
+                    &mut seen,
+                    &mut raw_entries,
+                    publisher.as_deref(),
+                    None,
+                )?;
+                directory_complete = Some(complete);
+            }
         }
         check_cancelled(operation.as_ref())?;
         Ok(title)
     })();
     match result {
-        Ok(title) => SearchPhaseResult {
-            source_index: job.source_index,
-            phase: job.phase,
-            source_id,
-            fallback_title,
-            title: Some(title),
-            items,
-            error: None,
-        },
+        Ok(title) => {
+            // Only an unbounded walk that ended on `hasMore == false` for
+            // every folder is a complete index. A stalled paging loop aborts
+            // the phase instead of reaching here, a failed child folder reports
+            // `false`, and a caller page bound (`maxPages`, single-page) keeps
+            // the scan query-only even when it happens to end early.
+            if directory_complete == Some(true) && options.bounded_page_limit().is_none() {
+                if let Some(store) = open_index_store(options) {
+                    let raw = search_index::dedupe_raw_entries(raw_entries, &policy);
+                    let _ = store.store(
+                        &source_template,
+                        options.recursive_folders,
+                        true,
+                        &title,
+                        &raw,
+                        &policy,
+                        search_index::now_ms(),
+                    );
+                }
+            }
+            SearchPhaseResult {
+                source_index: job.source_index,
+                phase: job.phase,
+                source_id,
+                fallback_title,
+                title: Some(title),
+                items,
+                error: None,
+            }
+        }
         Err(error) => SearchPhaseResult {
             source_index: job.source_index,
             phase: job.phase,
@@ -1230,10 +1599,20 @@ fn search_phase(
     }
 }
 
+/// Open the persistent index for this request. Index reads/writes fail open:
+/// an unusable root simply disables caching for the request.
+fn open_index_store(options: &LibrarySearchOptions) -> Option<search_index::SearchIndexStore> {
+    search_index::SearchIndexStore::open(&options.index_storage_root, options.index_retention_days)
+        .ok()
+        .flatten()
+}
+
 fn merge_phase_results(
     sources: Vec<LibrarySource>,
     phase_results: Vec<SearchPhaseResult>,
+    static_items: Vec<LibraryItem>,
     policy: &SecurityPolicy,
+    directory_enabled: bool,
 ) -> CoreResult<LibrarySearchResult> {
     let mut phases = std::iter::repeat_with(Vec::new)
         .take(sources.len())
@@ -1250,7 +1629,8 @@ fn merge_phase_results(
     }
 
     let mut output = LibrarySearchResult::default();
-    let mut global_urls = HashSet::new();
+    let mut ranked = RankedSearchItems::default();
+    let mut status_positions = HashMap::<String, usize>::new();
     for (source_index, source) in sources.into_iter().enumerate() {
         let source_phases = &mut phases[source_index];
         if source_phases.len() != 2 {
@@ -1260,13 +1640,14 @@ fn merge_phase_results(
                 false,
             ));
         }
+        // Directory (which carries the warm index snapshot) wins a duplicate
+        // URL over the network API, so the incremental path that publishes the
+        // cache first reaches the same owner and `indexed` flag as this merge.
         source_phases.sort_by_key(|result| match result.phase {
-            SearchPhase::Api => 0_u8,
-            SearchPhase::Directory => 1_u8,
+            SearchPhase::Directory => 0_u8,
+            SearchPhase::Api => 1_u8,
         });
         let mut title = source_fallback_title(&source);
-        let mut source_items = Vec::new();
-        let mut source_urls = HashSet::new();
         let mut api_error = None;
         let mut directory_error = None;
         for result in source_phases.drain(..) {
@@ -1281,24 +1662,49 @@ fn merge_phase_results(
                 title = value;
             }
             for item in result.items {
-                if source_urls.insert(search_item_key(&item, policy)) {
-                    source_items.push(item);
-                }
+                ranked.insert(item, policy)?;
             }
             match result.phase {
                 SearchPhase::Api => api_error = result.error,
                 SearchPhase::Directory => directory_error = result.error,
             }
         }
-        let error = select_source_error(api_error.as_ref(), directory_error.as_ref()).cloned();
-        let fresh = append_unique(&mut output.items, &mut global_urls, source_items, policy)?;
-        output.sources.push(LibrarySourceStatus {
-            source_id: source.source_id,
-            title,
-            found: fresh,
-            error_code: error.as_ref().map(|error| error.code.to_owned()),
-            error: error.map(|error| error.message),
-        });
+        let error = select_source_error(
+            api_error.as_ref(),
+            directory_error.as_ref(),
+            directory_enabled,
+        )
+        .cloned();
+        if let Some(&position) = status_positions.get(&source.source_id) {
+            let status = &mut output.sources[position];
+            if status.error.is_none() {
+                status.error_code = error.as_ref().map(|error| error.code.to_owned());
+                status.error = error.map(|error| error.message);
+            }
+        } else {
+            status_positions.insert(source.source_id.clone(), output.sources.len());
+            output.sources.push(LibrarySourceStatus {
+                source_id: source.source_id,
+                title,
+                found: 0,
+                error_code: error.as_ref().map(|error| error.code.to_owned()),
+                error: error.map(|error| error.message),
+            });
+        }
+    }
+    // Static rows fill only URLs that neither the cache nor the live phases
+    // produced, so a fresh network result is never replaced by stale index
+    // metadata.
+    for item in static_items {
+        ranked.insert_if_absent(item, policy)?;
+    }
+    output.items = ranked.finish();
+    let mut found = HashMap::<&str, usize>::new();
+    for item in &output.items {
+        *found.entry(&item.source_id).or_default() += 1;
+    }
+    for source in &mut output.sources {
+        source.found = found.get(source.source_id.as_str()).copied().unwrap_or(0);
     }
     Ok(output)
 }
@@ -1306,6 +1712,7 @@ fn merge_phase_results(
 fn select_source_error<'a>(
     api_error: Option<&'a CoreError>,
     directory_error: Option<&'a CoreError>,
+    directory_enabled: bool,
 ) -> Option<&'a CoreError> {
     ["share_cancelled", "password_required"]
         .into_iter()
@@ -1314,10 +1721,13 @@ fn select_source_error<'a>(
                 .filter(|error| error.code == code)
                 .or_else(|| directory_error.filter(|error| error.code == code))
         })
+        // When no directory backend ran, an API failure is the only signal the
+        // caller has; it must stay visible instead of reading as success.
+        .or(if directory_enabled { None } else { api_error })
         .or(directory_error)
 }
 
-fn search_step_deadline() -> Instant {
+pub(super) fn search_step_deadline() -> Instant {
     Instant::now() + SEARCH_NETWORK_BUDGET
 }
 
@@ -1329,258 +1739,80 @@ fn sanitize_search_source_error(error: CoreError, has_access_code: bool) -> Core
     }
 }
 
-// Keep cancellation, budget, and mutable result state explicit at this private
-// boundary so recursive network work cannot accidentally lose one of them.
-#[allow(clippy::too_many_arguments)]
-fn search_remote_fast_path(
-    browser: &mut Browser,
-    query: &str,
-    options: &LibrarySearchOptions,
-    policy: &SecurityPolicy,
-    operation: Option<&OperationHandle>,
-    items: &mut Vec<LibraryItem>,
-    seen: &mut HashSet<String>,
-    publisher: Option<&IncrementalPublisher>,
-) -> CoreResult<()> {
-    check_cancelled(operation)?;
-    if !browser
-        .ensure_search_capability_with_constraints(operation, Some(search_step_deadline()))?
-    {
-        return Ok(());
-    }
-    let mut expected_total = None;
-    for page in 1..=options.page_limit() {
-        check_cancelled(operation)?;
-        let page_state = browser.search_page_with_constraints(
-            query,
-            page,
-            Some(search_step_deadline()),
-            operation,
-        )?;
-        check_cancelled(operation)?;
-        match page_state {
-            PageState::End => break,
-            PageState::Busy => continue,
-            PageState::Items {
-                items: page_items,
-                total,
-                ..
-            } => {
-                if let Some(total) = total {
-                    expected_total = Some(total);
-                }
-                let before = items.len();
-                for item in page_items {
-                    append_matching(items, seen, item, query, policy)?;
-                }
-                if let Some(publisher) = publisher {
-                    publisher.publish_items(&items[before..])?;
-                }
-                if expected_total.is_some_and(|total| seen.len() >= total) {
-                    break;
-                }
-                if items.len() == before {
-                    if expected_total.is_some_and(|total| seen.len() < total) {
-                        return Err(CoreError::remote("源内搜索分页重复，结果未完整获取", false));
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    Ok(())
-}
+#[path = "search_api.rs"]
+mod search_api;
 
-// The tree coordinator owns both traversal queues and the source-level output;
-// grouping them into opaque state would make the security/budget flow harder to audit.
-#[allow(clippy::too_many_arguments)]
-fn search_directory_tree(
+use search_api::search_remote_fast_path;
+
+#[path = "search_directory.rs"]
+mod search_directory;
+
+use search_directory::search_directory_tree;
+
+pub(crate) fn index_scope(
     source: &LibrarySource,
-    root_browser: &mut Browser,
-    query: &str,
-    options: &LibrarySearchOptions,
+    recursive: bool,
     policy: &SecurityPolicy,
     limiter: Arc<RateLimiter>,
-    operation: Option<&OperationHandle>,
-    items: &mut Vec<LibraryItem>,
-    seen: &mut HashSet<String>,
-    publisher: Option<&IncrementalPublisher>,
-) -> CoreResult<()> {
-    let mut folders = VecDeque::new();
-    let mut folder_keys = HashSet::new();
-    if let Some(key) = search_folder_key(&source.share_url, policy) {
-        folder_keys.insert(key);
-    }
-    scan_directory(
-        root_browser,
-        query,
-        options,
-        policy,
-        operation,
-        items,
-        seen,
-        &mut folders,
-        &mut folder_keys,
-        publisher,
+    operation: &OperationHandle,
+    on_page: &dyn Fn(&[search_index::IndexEntry]) -> CoreResult<()>,
+) -> CoreResult<(String, Vec<search_index::IndexEntry>)> {
+    operation.wait_for_transfer()?;
+    let mut browser = Browser::open_with_constraints(
+        source.clone(),
+        LibraryTransport::build(policy.clone())?,
+        limiter.clone(),
+        Some(operation),
+        Some(search_step_deadline()),
     )?;
-
-    let mut scanned_folders = 1usize;
-    let mut first_child_error = None;
-    while let Some(folder) = folders.pop_front() {
-        check_cancelled(operation)?;
-        scanned_folders += 1;
-        if scanned_folders > MAX_SEARCH_FOLDERS {
-            return Err(CoreError::remote("目录数量超过 10000 个，停止搜索", false));
-        }
-        let mut nested_source = source.clone();
-        nested_source.share_url = folder.url;
-        let nested_result = LibraryTransport::build(policy.clone()).and_then(|transport| {
-            Browser::open_with_constraints(
-                nested_source,
-                transport,
-                limiter.clone(),
-                operation,
-                Some(search_step_deadline()),
-            )
-        });
-        check_cancelled(operation)?;
-        let mut nested_browser = match nested_result {
-            Ok(browser) => browser,
-            Err(error) => {
-                first_child_error.get_or_insert(error);
-                continue;
-            }
-        };
-        if let Err(error) = scan_directory(
-            &mut nested_browser,
-            query,
-            options,
-            policy,
-            operation,
-            items,
-            seen,
-            &mut folders,
-            &mut folder_keys,
-            publisher,
-        ) {
-            check_cancelled(operation)?;
-            first_child_error.get_or_insert(error);
-        }
+    let title = browser.source_title().to_owned();
+    let mut raw = Vec::new();
+    let complete = search_directory_tree(
+        source,
+        &mut browser,
+        &SearchQuery::new(""),
+        &LibrarySearchOptions {
+            recursive_folders: recursive,
+            ..Default::default()
+        },
+        policy,
+        limiter,
+        Some(operation),
+        &mut Vec::new(),
+        &mut HashSet::new(),
+        &mut raw,
+        None,
+        Some(on_page),
+    )?;
+    if !complete {
+        return Err(CoreError::remote("目录索引未完整", true));
     }
-    check_cancelled(operation)?;
-    first_child_error.map_or(Ok(()), Err)
+    Ok((title, search_index::dedupe_raw_entries(raw, policy)))
 }
 
-// Page scanning deliberately receives the same audited limits and dedupe sets
-// as the coordinator instead of hiding them in shared or global state.
-#[allow(clippy::too_many_arguments)]
-fn scan_directory(
-    browser: &mut Browser,
-    query: &str,
-    options: &LibrarySearchOptions,
-    policy: &SecurityPolicy,
-    operation: Option<&OperationHandle>,
-    items: &mut Vec<LibraryItem>,
-    seen: &mut HashSet<String>,
-    folders: &mut VecDeque<LibraryItem>,
-    folder_keys: &mut HashSet<String>,
-    publisher: Option<&IncrementalPublisher>,
-) -> CoreResult<()> {
-    let page_limit = options.page_limit().min(MAX_DIRECTORY_PAGES);
-    let mut first_folder_count = 0usize;
-    for page in 1..=page_limit {
-        check_cancelled(operation)?;
-        let listing =
-            browser.browse_page_with_constraints(page, operation, Some(search_step_deadline()))?;
-        check_cancelled(operation)?;
-        if page == 1 {
-            first_folder_count = listing.api_folder_count;
-        }
-        let before = items.len();
-        for item in listing.items {
-            if item.is_folder {
-                enqueue_search_folder(folders, folder_keys, item.clone(), policy)?;
-            }
-            append_matching(items, seen, item, query, policy)?;
-        }
-        if let Some(publisher) = publisher {
-            publisher.publish_items(&items[before..])?;
-        }
-        if !listing.has_more {
-            break;
-        }
-        if page == page_limit && options.max_pages == 0 {
-            return Err(CoreError::remote("目录搜索超过 100 页，未完整获取", false));
-        }
-    }
-
-    if first_folder_count >= DIRECTORY_PAGE_SIZE && page_limit >= 2 {
-        for page in 2..=page_limit {
-            check_cancelled(operation)?;
-            let (page_items, raw_count) = browser.folder_page_with_constraints(
-                page,
-                operation,
-                Some(search_step_deadline()),
-            )?;
-            check_cancelled(operation)?;
-            let before = items.len();
-            for item in page_items {
-                enqueue_search_folder(folders, folder_keys, item.clone(), policy)?;
-                append_matching(items, seen, item, query, policy)?;
-            }
-            if let Some(publisher) = publisher {
-                publisher.publish_items(&items[before..])?;
-            }
-            if raw_count < DIRECTORY_PAGE_SIZE {
-                break;
-            }
-            if page == page_limit && options.max_pages == 0 {
-                return Err(CoreError::remote(
-                    "目录子文件夹超过 100 页，未完整获取",
-                    false,
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn enqueue_search_folder(
-    queue: &mut VecDeque<LibraryItem>,
-    keys: &mut HashSet<String>,
-    item: LibraryItem,
-    policy: &SecurityPolicy,
-) -> CoreResult<()> {
-    if !item.is_folder || item.url.is_empty() {
-        return Ok(());
-    }
-    let Some(key) = search_folder_key(&item.url, policy) else {
-        return Ok(());
-    };
-    if keys.insert(key) {
-        if keys.len() > MAX_SEARCH_FOLDERS {
-            return Err(CoreError::remote("目录数量超过 10000 个，停止搜索", false));
-        }
-        queue.push_back(item);
-    }
-    Ok(())
-}
-
-fn search_folder_key(value: &str, policy: &SecurityPolicy) -> Option<String> {
+pub(super) fn search_folder_key(value: &str, policy: &SecurityPolicy) -> Option<String> {
     let target = parse_folder_target(value);
     let mut root = validate_page_url(&target.root_url, policy).ok()?;
     root.set_fragment(None);
     Some(format!("{}\n{}", root, target.folder_id))
 }
 
-fn append_matching(
+pub(super) fn append_matching(
     items: &mut Vec<LibraryItem>,
     seen: &mut HashSet<String>,
     item: LibraryItem,
-    query: &str,
+    query: &SearchQuery,
+    filter_level: Option<u8>,
     policy: &SecurityPolicy,
 ) -> CoreResult<()> {
-    if title_matches(&item, query) && seen.insert(search_item_key(&item, policy)) {
+    let accepted = match filter_level {
+        Some(level) => name_matches(&item.title, query, level),
+        // The source-local search API already applied its own matching; its
+        // rows are returned as-is instead of being re-filtered by directory
+        // fuzzy rules.
+        None => true,
+    };
+    if accepted && seen.insert(search_item_key(&item, policy)) {
         if items.len() >= MAX_SEARCH_RESULTS {
             return Err(CoreError::remote("搜索结果超过 50000 条，停止收集", false));
         }
@@ -1588,8 +1820,7 @@ fn append_matching(
     }
     Ok(())
 }
-
-fn search_item_key(item: &LibraryItem, policy: &SecurityPolicy) -> String {
+pub(super) fn search_item_key(item: &LibraryItem, policy: &SecurityPolicy) -> String {
     if item.is_folder {
         if let Some(key) = search_folder_key(&item.url, policy) {
             return format!("folder\n{key}");
@@ -1604,1097 +1835,16 @@ fn search_item_key(item: &LibraryItem, policy: &SecurityPolicy) -> String {
     format!("file\n{normalized}")
 }
 
-fn check_cancelled(operation: Option<&OperationHandle>) -> CoreResult<()> {
+pub(super) fn check_cancelled(operation: Option<&OperationHandle>) -> CoreResult<()> {
     operation.map_or(Ok(()), OperationHandle::check_cancelled)
 }
 
-fn title_matches(item: &LibraryItem, query: &str) -> bool {
-    query.trim().is_empty()
-        || item
-            .title
-            .to_lowercase()
-            .contains(&query.trim().to_lowercase())
+/// The folded match contract shared by directory, API and catalog local item
+/// search: rank `>= 0` means the value matches at `level` (0..=3).
+pub(super) fn name_matches(title: &str, query: &SearchQuery, level: u8) -> bool {
+    matching::match_rank(title, query, level) >= 0
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        io::{Read, Write},
-        net::TcpListener,
-        sync::{
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-            Mutex,
-        },
-    };
-
-    use super::*;
-
-    fn read_mock_request(stream: &mut std::net::TcpStream) -> String {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut bytes = Vec::new();
-        let mut buffer = [0_u8; 1_024];
-        let mut expected = None;
-        loop {
-            let read = stream.read(&mut buffer).unwrap_or(0);
-            if read == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&buffer[..read]);
-            if let Some(header_end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                let header_len = header_end + 4;
-                if expected.is_none() {
-                    let headers = String::from_utf8_lossy(&bytes[..header_len]);
-                    let content_length = headers.lines().find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .and_then(|value| value.trim().parse::<usize>().ok())
-                    });
-                    expected = Some(header_len + content_length.unwrap_or(0));
-                }
-                if bytes.len() >= expected.unwrap_or(header_len) {
-                    break;
-                }
-            }
-        }
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-
-    fn write_mock_response(stream: &mut std::net::TcpStream, content_type: &str, body: &str) {
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(response.as_bytes()).unwrap();
-    }
-
-    #[test]
-    fn test_search_deduplicates_sources_before_network() {
-        let source = LibrarySource {
-            source_id: "same".to_owned(),
-            title: "x-one".to_owned(),
-            share_url: "https://invalid.example/source".to_owned(),
-            password: String::new(),
-        };
-        let result = search(
-            "x".to_owned(),
-            vec![source.clone(), source],
-            LibrarySearchOptions::default(),
-            SecurityPolicy::Production,
-            Arc::new(RateLimiter::new(Duration::ZERO)),
-            None,
-        )
-        .unwrap();
-        assert_eq!(result.sources.len(), 1);
-    }
-
-    fn invalid_sources(count: usize) -> Vec<LibrarySource> {
-        (0..count)
-            .map(|index| LibrarySource {
-                source_id: format!("s{index}"),
-                title: format!("源 {index}"),
-                share_url: "https://invalid.example/source".to_owned(),
-                password: String::new(),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn test_search_accepts_current_606_source_catalog_and_deduplicates_with_bounded_workers() {
-        let options = LibrarySearchOptions::default();
-
-        let result = search(
-            "tool".to_owned(),
-            {
-                let mut sources = invalid_sources(606);
-                sources.push(sources[0].clone());
-                sources
-            },
-            options,
-            SecurityPolicy::Production,
-            Arc::new(RateLimiter::new(Duration::ZERO)),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(result.sources.len(), 606);
-        assert!(result.sources.iter().all(|status| status.error.is_some()));
-    }
-
-    #[test]
-    fn test_search_rejects_more_than_4096_sources() {
-        let error = search(
-            "tool".to_owned(),
-            invalid_sources(4_097),
-            LibrarySearchOptions::default(),
-            SecurityPolicy::Production,
-            Arc::new(RateLimiter::new(Duration::ZERO)),
-            None,
-        )
-        .unwrap_err();
-
-        assert_eq!(error.code, "invalid_argument");
-        assert_eq!(error.message, "软件源数量必须为 1-4096 个");
-    }
-
-    #[test]
-    fn test_search_remote_fast_path_always_completes_recursive_directory_tree() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let request_trace = Arc::new(Mutex::new(Vec::new()));
-        let server_trace = request_trace.clone();
-        let stop_server = Arc::new(AtomicBool::new(false));
-        let server_stop = stop_server.clone();
-        let server = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let mut connections = Vec::new();
-            while !server_stop.load(Ordering::SeqCst) && Instant::now() < deadline {
-                let (stream, _) = match listener.accept() {
-                    Ok(connection) => connection,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(1));
-                        continue;
-                    }
-                    Err(error) => panic!("mock listener failed: {error}"),
-                };
-                let connection_trace = server_trace.clone();
-                connections.push(thread::spawn(move || {
-                    let mut stream = stream;
-                    let request = read_mock_request(&mut stream);
-                    let first_line = request.lines().next().unwrap_or_default();
-                    if first_line.is_empty() {
-                        return;
-                    }
-                    connection_trace.lock().unwrap().push(format!(
-                        "{first_line}; folder42={}",
-                        request.contains("folder_id=42")
-                    ));
-                    let body = if first_line.starts_with("GET /source ") {
-                        r#"<title>完整软件库</title><script>
-                    var token='x';
-                    const files={url:'/filemoreajax.php?file=9'};
-                    const folders={url:'/foldermoreajax.php?file=9'};
-                    const search={url:'/search/s.php?file=9','sign':'sig','t':token,'uid':'7'};
-                    </script>"#
-                    } else if first_line.starts_with("POST /search/s.php?file=9 ") {
-                        assert!(request.contains("pwd=secret"));
-                        r#"{"zt":1,"total":1,"item":[{"id":"/same","name_all":"RemoteHit.apk"}]}"#
-                    } else if first_line.starts_with("POST /foldermoreajax.php?file=9 ") {
-                        assert!(request.contains("pwd=secret"));
-                        if request.contains("folder_id=42") {
-                            r#"{"zt":2}"#
-                        } else {
-                            r#"{"zt":1,"text":[{"fol_id":"42","name":"子目录"}]}"#
-                        }
-                    } else if first_line.starts_with("POST /filemoreajax.php?file=9 ") {
-                        assert!(request.contains("pwd=secret"));
-                        if request.contains("folder_id=42") {
-                            r#"{"zt":1,"text":[{"id":"nested","name_all":"NestedHit.apk"}]}"#
-                        } else {
-                            r#"{"zt":1,"text":[{"id":"same","name_all":"RemoteHit.apk"},{"id":"directory","name_all":"DirectoryHit.apk"}]}"#
-                        }
-                    } else {
-                        panic!("unexpected mock request: {first_line}");
-                    };
-                    write_mock_response(
-                        &mut stream,
-                        if first_line.starts_with("GET ") {
-                            "text/html"
-                        } else {
-                            "application/json"
-                        },
-                        body,
-                    );
-                }));
-            }
-            for connection in connections {
-                connection.join().unwrap();
-            }
-        });
-        let operation = crate::operation::begin(
-            Some("search-api-directory-completion-test"),
-            crate::operation::OperationKind::LibrarySearch,
-        )
-        .unwrap()
-        .unwrap();
-        let result = search(
-            "Hit".to_owned(),
-            vec![LibrarySource {
-                source_id: "mock".to_owned(),
-                title: "完整软件库".to_owned(),
-                share_url: format!("{origin}/source"),
-                password: "secret".to_owned(),
-            }],
-            LibrarySearchOptions {
-                until_last_page: true,
-                max_pages: 4,
-            },
-            SecurityPolicy::Test {
-                origin: origin.clone(),
-            },
-            Arc::new(RateLimiter::new(Duration::ZERO)),
-            Some(operation.clone()),
-        );
-        stop_server.store(true, Ordering::SeqCst);
-        server.join().unwrap();
-        let result = result.unwrap();
-
-        assert_eq!(result.sources.len(), 1);
-        let titles = result
-            .items
-            .iter()
-            .map(|item| item.title.as_str())
-            .collect::<HashSet<_>>();
-        assert_eq!(
-            result.sources[0].found,
-            3,
-            "titles: {titles:?}; status: {}; requests: {:?}",
-            serde_json::to_string(&result.sources[0]).unwrap(),
-            request_trace.lock().unwrap()
-        );
-        let trace = request_trace.lock().unwrap();
-        assert!(trace
-            .iter()
-            .any(|entry| entry.starts_with("POST /search/s.php")));
-        assert!(trace
-            .iter()
-            .any(|entry| entry.starts_with("POST /filemoreajax.php")
-                && entry.ends_with("folder42=true")));
-        drop(trace);
-        assert!(result.sources[0].error.is_none());
-        assert_eq!(
-            titles,
-            HashSet::from(["RemoteHit.apk", "DirectoryHit.apk", "NestedHit.apk"])
-        );
-        let json = serde_json::to_string(&result).unwrap();
-        assert!(!json.contains("secret"));
-        assert!(!json.to_ascii_lowercase().contains("password"));
-        let status = crate::operation::status("search-api-directory-completion-test").unwrap();
-        assert_eq!(status["completedUnits"], 1);
-        assert_eq!(status["totalUnits"], 1);
-        assert_eq!(status["itemsFound"], 3);
-        operation.finish_success();
-        crate::operation::forget("search-api-directory-completion-test").unwrap();
-    }
-
-    #[test]
-    fn test_enqueue_search_folder_uses_virtual_key_and_rejects_untrusted_url() {
-        let mut queue = std::collections::VecDeque::new();
-        let mut keys = HashSet::new();
-        let first = LibraryItem {
-            url: "https://www.lanzouw.com/b1#lanzou-folder=42&title=one".to_owned(),
-            is_folder: true,
-            ..LibraryItem::default()
-        };
-        let duplicate = LibraryItem {
-            url: "https://www.lanzouw.com/b1#lanzou-folder=42&title=two".to_owned(),
-            is_folder: true,
-            ..LibraryItem::default()
-        };
-        let advertisement = LibraryItem {
-            url: "https://evil.example/folder".to_owned(),
-            is_folder: true,
-            ..LibraryItem::default()
-        };
-
-        enqueue_search_folder(&mut queue, &mut keys, first, &SecurityPolicy::Production).unwrap();
-        enqueue_search_folder(
-            &mut queue,
-            &mut keys,
-            duplicate,
-            &SecurityPolicy::Production,
-        )
-        .unwrap();
-        enqueue_search_folder(
-            &mut queue,
-            &mut keys,
-            advertisement,
-            &SecurityPolicy::Production,
-        )
-        .unwrap();
-
-        assert_eq!(queue.len(), 1);
-        assert_eq!(keys.len(), 1);
-    }
-
-    #[test]
-    fn test_title_matches_is_unicode_case_insensitive() {
-        let item = LibraryItem {
-            title: "Rust工具箱".to_owned(),
-            ..LibraryItem::default()
-        };
-        assert!(title_matches(&item, "rust"));
-        assert!(!title_matches(&item, "flutter"));
-    }
-
-    #[test]
-    fn test_source_error_with_password_uses_fixed_safe_message() {
-        let error = sanitize_search_source_error(
-            CoreError::remote("password=secret&amp;secret%3D1", false),
-            true,
-        );
-        assert_eq!(
-            error.message,
-            super::super::security::ACCESS_CODE_REMOTE_ERROR
-        );
-    }
-
-    #[test]
-    fn test_share_cancelled_source_error_stays_explicit_with_password() {
-        let error = sanitize_search_source_error(
-            CoreError::new("share_cancelled", "分享已取消", false),
-            true,
-        );
-
-        assert_eq!(error.code, "share_cancelled");
-        assert_eq!(error.message, "分享已取消");
-        assert!(!error.retriable);
-    }
-
-    #[test]
-    fn test_password_required_source_error_keeps_code_with_safe_message() {
-        let error = sanitize_search_source_error(
-            CoreError::new(
-                "password_required",
-                "password=not-serialized is incorrect",
-                false,
-            ),
-            true,
-        );
-        assert_eq!(error.code, "password_required");
-        assert_eq!(
-            error.message,
-            super::super::security::ACCESS_CODE_REMOTE_ERROR
-        );
-        assert!(!error.message.contains("not-serialized"));
-    }
-
-    #[test]
-    fn test_merge_phase_results_preserves_share_cancelled_code_with_password() {
-        let source = LibrarySource {
-            source_id: "protected".to_owned(),
-            title: "受保护源".to_owned(),
-            share_url: "https://www.lanzouw.com/protected".to_owned(),
-            password: "not-serialized".to_owned(),
-        };
-        let phase_results = vec![
-            SearchPhaseResult {
-                source_index: 0,
-                phase: SearchPhase::Api,
-                source_id: source.source_id.clone(),
-                fallback_title: source.title.clone(),
-                title: None,
-                items: Vec::new(),
-                error: Some(CoreError::new("share_cancelled", "分享已取消", false)),
-            },
-            SearchPhaseResult {
-                source_index: 0,
-                phase: SearchPhase::Directory,
-                source_id: source.source_id.clone(),
-                fallback_title: source.title.clone(),
-                title: None,
-                items: Vec::new(),
-                error: Some(CoreError::remote("password=not-serialized", false)),
-            },
-        ];
-
-        let result = merge_phase_results(
-            vec![source.clone()],
-            phase_results,
-            &SecurityPolicy::Production,
-        )
-        .unwrap();
-        assert_eq!(
-            result.sources[0].error_code.as_deref(),
-            Some("share_cancelled")
-        );
-        assert_eq!(result.sources[0].error.as_deref(), Some("分享已取消"));
-        let json = serde_json::to_string(&result).unwrap();
-        assert!(!json.contains("not-serialized"));
-        assert!(json.contains("share_cancelled"));
-    }
-
-    #[test]
-    fn test_merge_phase_results_normalizes_virtual_folder_identity() {
-        let source = LibrarySource {
-            source_id: "folders".to_owned(),
-            title: "目录源".to_owned(),
-            share_url: "https://www.lanzouw.com/root".to_owned(),
-            password: String::new(),
-        };
-        let phase = |phase, title: &str| SearchPhaseResult {
-            source_index: 0,
-            phase,
-            source_id: source.source_id.clone(),
-            fallback_title: source.title.clone(),
-            title: Some(source.title.clone()),
-            items: vec![LibraryItem {
-                source_id: source.source_id.clone(),
-                title: title.to_owned(),
-                url: format!("https://www.lanzouw.com/root#lanzou-folder=42&title={title}"),
-                is_folder: true,
-                ..LibraryItem::default()
-            }],
-            error: None,
-        };
-
-        let phase_results = vec![
-            phase(SearchPhase::Api, "api-name"),
-            phase(SearchPhase::Directory, "directory-name"),
-        ];
-        let result = merge_phase_results(
-            vec![source.clone()],
-            phase_results,
-            &SecurityPolicy::Production,
-        )
-        .unwrap();
-        assert_eq!(result.items.len(), 1);
-        assert_eq!(result.sources[0].found, 1);
-    }
-
-    #[test]
-    fn test_append_unique_keeps_partial_source_results() {
-        let mut output = vec![LibraryItem {
-            title: "existing".to_owned(),
-            url: "https://www.lanzouw.com/a".to_owned(),
-            ..LibraryItem::default()
-        }];
-        let mut seen = HashSet::from([search_item_key(&output[0], &SecurityPolicy::Production)]);
-        let fresh = append_unique(
-            &mut output,
-            &mut seen,
-            vec![
-                LibraryItem {
-                    title: "duplicate".to_owned(),
-                    url: "https://www.lanzouw.com/a".to_owned(),
-                    ..LibraryItem::default()
-                },
-                LibraryItem {
-                    title: "partial".to_owned(),
-                    url: "https://www.lanzouw.com/b".to_owned(),
-                    ..LibraryItem::default()
-                },
-            ],
-            &SecurityPolicy::Production,
-        )
-        .unwrap();
-        assert_eq!(fresh, 1);
-        assert_eq!(output.len(), 2);
-        assert_eq!(output[1].title, "partial");
-    }
-
-    #[test]
-    fn test_search_updates_progress_after_each_source() {
-        let operation = crate::operation::begin(
-            Some("search-progress-test"),
-            crate::operation::OperationKind::LibrarySearch,
-        )
-        .unwrap()
-        .unwrap();
-        let sources = ["one", "two"]
-            .into_iter()
-            .map(|id| LibrarySource {
-                source_id: id.to_owned(),
-                title: id.to_owned(),
-                share_url: "https://invalid.example/source".to_owned(),
-                password: String::new(),
-            })
-            .collect();
-
-        let result = search(
-            "tool".to_owned(),
-            sources,
-            LibrarySearchOptions::default(),
-            SecurityPolicy::Production,
-            Arc::new(RateLimiter::new(Duration::ZERO)),
-            Some(operation.clone()),
-        )
-        .unwrap();
-        assert_eq!(result.sources.len(), 2);
-        let status = crate::operation::status("search-progress-test").unwrap();
-        assert_eq!(status["completedUnits"], 2);
-        assert_eq!(status["totalUnits"], 2);
-        assert_eq!(status["itemsFound"], 0);
-        operation.finish_success();
-        crate::operation::forget("search-progress-test").unwrap();
-    }
-
-    #[test]
-    fn test_search_honors_cancellation_before_network() {
-        let operation = crate::operation::begin(
-            Some("search-cancel-test"),
-            crate::operation::OperationKind::LibrarySearch,
-        )
-        .unwrap()
-        .unwrap();
-        crate::operation::cancel("search-cancel-test").unwrap();
-        let source = LibrarySource {
-            source_id: "source".to_owned(),
-            title: "source".to_owned(),
-            share_url: "https://www.lanzouw.com/b1".to_owned(),
-            password: "not-exposed".to_owned(),
-        };
-
-        let error = search(
-            "tool".to_owned(),
-            vec![source],
-            LibrarySearchOptions::default(),
-            SecurityPolicy::Production,
-            Arc::new(RateLimiter::new(Duration::ZERO)),
-            Some(operation.clone()),
-        )
-        .unwrap_err();
-        assert_eq!(error.code, "cancelled");
-        assert_eq!(error.message, "操作已取消");
-        operation.finish_result::<()>(&Err(error));
-        crate::operation::forget("search-cancel-test").unwrap();
-    }
-
-    fn completed_source(source_id: &str, url: &str) -> SearchOneSuccess {
-        (
-            source_id.to_owned(),
-            source_id.to_owned(),
-            vec![LibraryItem {
-                source_id: source_id.to_owned(),
-                title: source_id.to_owned(),
-                url: url.to_owned(),
-                ..LibraryItem::default()
-            }],
-        )
-    }
-
-    #[test]
-    fn test_concurrent_sources_publish_fast_completion_before_slow_source_finishes() {
-        let operation = crate::operation::begin(
-            Some("search-mid-batch-progress-test"),
-            crate::operation::OperationKind::LibrarySearch,
-        )
-        .unwrap()
-        .unwrap();
-        operation.set_total_units(2);
-        let (result_sender, result_receiver) = std::sync::mpsc::channel();
-        let (fast_sent, fast_observed) = std::sync::mpsc::channel();
-        let (release_slow, slow_released) = std::sync::mpsc::channel();
-
-        let slow_sender = result_sender.clone();
-        let slow = std::thread::spawn(move || {
-            slow_released.recv().unwrap();
-            slow_sender
-                .send((
-                    0,
-                    Ok(completed_source("slow", "https://www.lanzouw.com/slow")),
-                ))
-                .unwrap();
-        });
-        let fast = std::thread::spawn(move || {
-            result_sender
-                .send((
-                    1,
-                    Ok(completed_source("fast", "https://www.lanzouw.com/fast")),
-                ))
-                .unwrap();
-            fast_sent.send(()).unwrap();
-        });
-        let collector_operation = operation.clone();
-        let collector = std::thread::spawn(move || {
-            let mut progress_urls = HashSet::new();
-            collect_search_results(
-                result_receiver,
-                2,
-                Some(&collector_operation),
-                &mut progress_urls,
-            )
-        });
-
-        fast_observed.recv().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let status = crate::operation::status("search-mid-batch-progress-test").unwrap();
-            if status["completedUnits"] == 1 {
-                assert_eq!(status["totalUnits"], 2);
-                assert_eq!(status["itemsFound"], 1);
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "fast source progress was not published"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        release_slow.send(()).unwrap();
-        let results = collector.join().unwrap().unwrap();
-        assert_eq!(results.len(), 2);
-        assert_eq!(results[0].as_ref().unwrap().0, "slow");
-        assert_eq!(results[1].as_ref().unwrap().0, "fast");
-        fast.join().unwrap();
-        slow.join().unwrap();
-        operation.finish_success();
-        crate::operation::forget("search-mid-batch-progress-test").unwrap();
-    }
-
-    fn scheduled_source(source_id: &str) -> LibrarySource {
-        LibrarySource {
-            source_id: source_id.to_owned(),
-            title: source_id.to_owned(),
-            share_url: format!("https://www.lanzouw.com/{source_id}"),
-            password: String::new(),
-        }
-    }
-
-    fn completed_phase(job: SearchPhaseJob) -> SearchPhaseResult {
-        SearchPhaseResult {
-            source_index: job.source_index,
-            phase: job.phase,
-            source_id: job.source.source_id.clone(),
-            fallback_title: job.source.title.clone(),
-            title: Some(job.source.title),
-            items: Vec::new(),
-            error: None,
-        }
-    }
-
-    #[test]
-    fn test_phase_scheduler_refills_completed_source_without_batch_barrier() {
-        let sources = vec![
-            scheduled_source("slow"),
-            scheduled_source("fast"),
-            scheduled_source("refill"),
-        ];
-        let (release_slow, slow_release) = std::sync::mpsc::channel();
-        let slow_release = Arc::new(Mutex::new(slow_release));
-        let (events, observed) = std::sync::mpsc::channel();
-        let runner: SearchPhaseRunner = Arc::new(move |job| {
-            events.send(job.source.source_id.clone()).unwrap();
-            if job.source.source_id == "slow" && job.phase == SearchPhase::Api {
-                slow_release.lock().unwrap().recv().unwrap();
-            }
-            completed_phase(job)
-        });
-        let coordinator = std::thread::spawn(move || {
-            run_search_phase_jobs(&sources, 2, Duration::ZERO, None, runner, |_, _| Ok(()))
-        });
-
-        let mut refill_started = false;
-        for _ in 0..6 {
-            let source_id = observed.recv_timeout(Duration::from_secs(2)).unwrap();
-            refill_started |= source_id == "refill";
-            if refill_started {
-                break;
-            }
-        }
-        assert!(
-            refill_started,
-            "a completed source must immediately refill its slot"
-        );
-        release_slow.send(()).unwrap();
-        assert_eq!(coordinator.join().unwrap().unwrap().len(), 6);
-    }
-
-    #[test]
-    fn test_phase_scheduler_is_global_across_concurrent_search_calls() {
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let worker_ids = Arc::new(Mutex::new(HashSet::new()));
-        let start = Arc::new(std::sync::Barrier::new(3));
-        let mut coordinators = Vec::new();
-        for invocation in 0..2 {
-            let active = active.clone();
-            let peak = peak.clone();
-            let worker_ids = worker_ids.clone();
-            let start = start.clone();
-            coordinators.push(std::thread::spawn(move || {
-                let sources = (0..32)
-                    .map(|index| scheduled_source(&format!("{invocation}-{index}")))
-                    .collect::<Vec<_>>();
-                let runner: SearchPhaseRunner = Arc::new(move |job| {
-                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(now, Ordering::SeqCst);
-                    worker_ids
-                        .lock()
-                        .unwrap()
-                        .insert(format!("{:?}", std::thread::current().id()));
-                    assert!(std::thread::current()
-                        .name()
-                        .is_some_and(|name| name.starts_with("lanzou-search-")));
-                    std::thread::sleep(Duration::from_millis(20));
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    completed_phase(job)
-                });
-                start.wait();
-                run_search_phase_jobs(
-                    &sources,
-                    sources.len(),
-                    Duration::ZERO,
-                    None,
-                    runner,
-                    |_, _| Ok(()),
-                )
-                .unwrap()
-            }));
-        }
-        start.wait();
-        for coordinator in coordinators {
-            assert_eq!(coordinator.join().unwrap().len(), 64);
-        }
-        let adaptive_limit = crate::parallelism::network_worker_capacity();
-        assert!(peak.load(Ordering::SeqCst) <= adaptive_limit);
-        assert!(worker_ids.lock().unwrap().len() <= adaptive_limit);
-    }
-
-    #[test]
-    fn test_phase_scheduler_runs_authoritative_directory_while_api_is_hanging() {
-        let sources = vec![scheduled_source("source")];
-        let (release_api, api_release) = std::sync::mpsc::channel();
-        let api_release = Arc::new(Mutex::new(api_release));
-        let (events, observed) = std::sync::mpsc::channel();
-        let runner: SearchPhaseRunner = Arc::new(move |job| {
-            match job.phase {
-                SearchPhase::Api => {
-                    events.send("api-start").unwrap();
-                    api_release.lock().unwrap().recv().unwrap();
-                }
-                SearchPhase::Directory => events.send("directory-complete").unwrap(),
-            }
-            completed_phase(job)
-        });
-        let coordinator = std::thread::spawn(move || {
-            run_search_phase_jobs(&sources, 1, Duration::ZERO, None, runner, |_, _| Ok(()))
-        });
-
-        let before_release = (0..2)
-            .map(|_| observed.recv_timeout(Duration::from_secs(2)).unwrap())
-            .collect::<HashSet<_>>();
-        assert_eq!(
-            before_release,
-            HashSet::from(["api-start", "directory-complete"])
-        );
-        release_api.send(()).unwrap();
-        assert_eq!(coordinator.join().unwrap().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn test_source_rotation_yields_capacity_without_discarding_slow_result() {
-        let sources = vec![scheduled_source("slow"), scheduled_source("rotated")];
-        let (release_slow, slow_release) = std::sync::mpsc::channel();
-        let slow_release = Arc::new(Mutex::new(slow_release));
-        let (events, observed) = std::sync::mpsc::channel();
-        let runner: SearchPhaseRunner = Arc::new(move |job| {
-            events
-                .send((job.source.source_id.clone(), job.phase))
-                .unwrap();
-            if job.source.source_id == "slow" && job.phase == SearchPhase::Api {
-                slow_release.lock().unwrap().recv().unwrap();
-            }
-            completed_phase(job)
-        });
-        let coordinator = std::thread::spawn(move || {
-            run_search_phase_jobs(
-                &sources,
-                1,
-                Duration::from_millis(30),
-                None,
-                runner,
-                |_, _| Ok(()),
-            )
-        });
-
-        let mut rotated_started = false;
-        for _ in 0..4 {
-            let (source_id, _) = observed.recv_timeout(Duration::from_secs(2)).unwrap();
-            rotated_started |= source_id == "rotated";
-            if rotated_started {
-                break;
-            }
-        }
-        assert!(
-            rotated_started,
-            "the next source must start before the slow result arrives"
-        );
-        release_slow.send(()).unwrap();
-        let results = coordinator.join().unwrap().unwrap();
-        assert_eq!(results.len(), 4);
-        assert_eq!(
-            results
-                .iter()
-                .filter(|result| result.source_id == "slow")
-                .count(),
-            2
-        );
-    }
-
-    #[test]
-    fn test_phase_scheduler_cancels_while_coordinator_is_waiting() {
-        let operation_id = "search-scheduler-wait-cancel-test";
-        let operation = crate::operation::begin(
-            Some(operation_id),
-            crate::operation::OperationKind::LibrarySearch,
-        )
-        .unwrap()
-        .unwrap();
-        let worker_operation = operation.clone();
-        let scheduler_operation = operation.clone();
-        let (started, observed) = std::sync::mpsc::channel();
-        let began = Instant::now();
-        let phase_runner: SearchPhaseRunner = Arc::new(move |job| {
-            started.send(()).unwrap();
-            while !worker_operation.is_cancellation_requested() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            completed_phase(job)
-        });
-        let coordinator = std::thread::spawn(move || {
-            run_search_phase_jobs(
-                &[scheduled_source("blocked")],
-                1,
-                Duration::ZERO,
-                Some(&scheduler_operation),
-                phase_runner,
-                |_, _| Ok(()),
-            )
-        });
-        observed.recv_timeout(Duration::from_secs(2)).unwrap();
-        crate::operation::cancel(operation_id).unwrap();
-        let error = match coordinator.join().unwrap() {
-            Ok(_) => panic!("cancelled scheduling must not complete successfully"),
-            Err(error) => error,
-        };
-        assert_eq!(error.code, "cancelled");
-        assert!(began.elapsed() < Duration::from_millis(500));
-        operation.finish_result::<()>(&Err(error));
-        crate::operation::forget(operation_id).unwrap();
-    }
-
-    #[test]
-    fn test_paused_scheduler_finishes_admitted_work_but_stops_new_admission() {
-        let operation_id = "search-scheduler-pause-admission-test";
-        let operation = crate::operation::begin(
-            Some(operation_id),
-            crate::operation::OperationKind::LibrarySearch,
-        )
-        .unwrap()
-        .unwrap();
-        let sources = vec![scheduled_source("first"), scheduled_source("second")];
-        let (events, observed) = std::sync::mpsc::channel();
-        let (release_api, api_release) = std::sync::mpsc::channel();
-        let api_release = Arc::new(Mutex::new(api_release));
-        let runner: SearchPhaseRunner = Arc::new(move |job| {
-            events
-                .send((job.source.source_id.clone(), job.phase))
-                .unwrap();
-            if job.source.source_id == "first" && job.phase == SearchPhase::Api {
-                api_release.lock().unwrap().recv().unwrap();
-            }
-            completed_phase(job)
-        });
-        let scheduler_operation = operation.clone();
-        let coordinator = std::thread::spawn(move || {
-            run_search_phase_jobs(
-                &sources,
-                1,
-                Duration::ZERO,
-                Some(&scheduler_operation),
-                runner,
-                |_, _| Ok(()),
-            )
-        });
-
-        let first_two = (0..2)
-            .map(|_| observed.recv_timeout(Duration::from_secs(2)).unwrap())
-            .collect::<Vec<_>>();
-        assert!(first_two.iter().all(|(source_id, _)| source_id == "first"));
-        operation.pause();
-        release_api.send(()).unwrap();
-        assert!(observed.recv_timeout(Duration::from_millis(150)).is_err());
-
-        operation.resume();
-        let resumed = observed.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(resumed.0, "second");
-        assert_eq!(coordinator.join().unwrap().unwrap().len(), 4);
-        operation.finish_success();
-        crate::operation::forget(operation_id).unwrap();
-    }
-
-    #[test]
-    fn test_single_character_search_is_name_only_and_performs_zero_network_requests() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(AtomicUsize::new(0));
-        let server_requests = requests.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let server_stop = stop.clone();
-        let server = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !server_stop.load(Ordering::SeqCst) && Instant::now() < deadline {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        server_requests.fetch_add(1, Ordering::SeqCst);
-                        let _ = read_mock_request(&mut stream);
-                        write_mock_response(&mut stream, "text/html", "<title>unexpected</title>");
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(error) => panic!("mock listener failed: {error}"),
-                }
-            }
-        });
-
-        let result = search(
-            "库".to_owned(),
-            vec![LibrarySource {
-                source_id: "name-only".to_owned(),
-                title: "软件库".to_owned(),
-                share_url: format!("{origin}/source"),
-                password: String::new(),
-            }],
-            LibrarySearchOptions::default(),
-            SecurityPolicy::Test {
-                origin: origin.clone(),
-            },
-            Arc::new(RateLimiter::new(Duration::ZERO)),
-            None,
-        )
-        .unwrap();
-        stop.store(true, Ordering::SeqCst);
-        server.join().unwrap();
-
-        assert_eq!(requests.load(Ordering::SeqCst), 0);
-        assert!(result.items.is_empty());
-        assert_eq!(result.sources.len(), 1);
-        assert_eq!(result.sources[0].title, "软件库");
-    }
-
-    #[test]
-    fn test_incremental_start_read_ack_and_forget_have_no_synchronous_fallback() {
-        let operation_id = "incremental-primitives-name-only";
-        let origin = "http://127.0.0.1:9".to_owned();
-        let started = start_incremental_search(
-            operation_id,
-            "库".to_owned(),
-            vec![LibrarySource {
-                source_id: "name-only".to_owned(),
-                title: "软件库".to_owned(),
-                share_url: format!("{origin}/source"),
-                password: String::new(),
-            }],
-            LibrarySearchOptions::default(),
-            SecurityPolicy::Test {
-                origin: origin.clone(),
-            },
-            Arc::new(RateLimiter::new(Duration::ZERO)),
-            Vec::new(),
-            None,
-        )
-        .unwrap();
-        assert_eq!(started.operation_id, operation_id);
-        assert_eq!(started.state, SearchJournalState::Running);
-
-        let mut cursor = started.cursor;
-        let mut states = Vec::new();
-        let mut source_updates = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let read = read_incremental_search(operation_id, Some(&cursor), None, 8).unwrap();
-            for batch in &read.batches {
-                assert!(batch.items.len() <= 100);
-                if let Some(state) = &batch.state {
-                    states.push(state.state);
-                }
-                source_updates.extend(batch.sources.iter().cloned());
-            }
-            if !read.batches.is_empty() {
-                cursor = read.cursor.clone();
-            }
-            if states
-                .iter()
-                .any(|state| *state == SearchJournalState::Succeeded)
-            {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "incremental search did not finish"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        assert_eq!(states.first(), Some(&SearchJournalState::Running));
-        assert_eq!(states.last(), Some(&SearchJournalState::Succeeded));
-        assert_eq!(source_updates.len(), 1);
-        assert_eq!(source_updates[0].source_id, "name-only");
-        let acknowledged =
-            read_incremental_search(operation_id, Some(&cursor), Some(&cursor), 8).unwrap();
-        assert_eq!(acknowledged.acknowledged_cursor, cursor);
-        assert!(forget_incremental_search(operation_id).unwrap().forgotten);
-    }
-
-    #[test]
-    fn test_incremental_pause_resume_cancel_primitives_publish_linear_state_updates() {
-        let operation_id = "incremental-control-primitives";
-        let operation = crate::operation::begin(
-            Some(operation_id),
-            crate::operation::OperationKind::LibrarySearch,
-        )
-        .unwrap()
-        .unwrap();
-        let publisher =
-            Arc::new(IncrementalPublisher::new(SecurityPolicy::Production, None).unwrap());
-        publisher
-            .publish_operation(&operation.status(), None)
-            .unwrap();
-        INCREMENTAL_SEARCHES
-            .register(operation.clone(), publisher.clone())
-            .unwrap();
-
-        let paused = pause_incremental_search(operation_id).unwrap();
-        assert_eq!(paused.operation.state, OperationState::Paused);
-        let resumed = resume_incremental_search(operation_id).unwrap();
-        assert_eq!(resumed.operation.state, OperationState::Running);
-        let cancelling = cancel_incremental_search(operation_id).unwrap();
-        assert_eq!(cancelling.operation.state, OperationState::Cancelling);
-        assert!(cancelling.operation.revision > resumed.operation.revision);
-        operation.finish_success();
-        publisher
-            .publish_operation(&operation.status(), None)
-            .unwrap();
-
-        let read = read_incremental_search(operation_id, None, None, 8).unwrap();
-        let states = read
-            .batches
-            .iter()
-            .filter_map(|batch| batch.state.as_ref().map(|state| state.state))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            states,
-            vec![
-                SearchJournalState::Running,
-                SearchJournalState::Paused,
-                SearchJournalState::Running,
-                SearchJournalState::Cancelling,
-                SearchJournalState::Cancelled,
-            ]
-        );
-        let acknowledged =
-            read_incremental_search(operation_id, Some(&read.cursor), Some(&read.cursor), 8)
-                .unwrap();
-        assert_eq!(acknowledged.acknowledged_cursor, read.cursor);
-        assert!(forget_incremental_search(operation_id).unwrap().forgotten);
-    }
-
-    #[test]
-    fn test_incremental_cursor_generation_rejects_stale_cursor_after_id_reuse() {
-        let first = IncrementalPublisher::new(SecurityPolicy::Production, None).unwrap();
-        let stale_cursor = first.acknowledged_cursor();
-        let second = IncrementalPublisher::new(SecurityPolicy::Production, None).unwrap();
-
-        assert_ne!(stale_cursor, second.acknowledged_cursor());
-        assert_eq!(
-            second.read(Some(&stale_cursor), 1).unwrap_err().code,
-            "invalid_argument"
-        );
-    }
-}
+#[path = "search_tests.rs"]
+mod tests;

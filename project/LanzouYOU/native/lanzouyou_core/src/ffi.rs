@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    dispatch::dispatch_json,
+    dispatch::{dispatch_json, management_dispatch_json, parser_dispatch_json},
     error::{CoreError, Envelope},
 };
 
@@ -18,13 +18,37 @@ use crate::{
 /// duration of this call. The returned pointer must be released exactly once by
 /// [`lanzouyou_free`].
 pub unsafe extern "C" fn lanzouyou_dispatch(request: *const c_char) -> *mut c_char {
+    unsafe { dispatch_ffi(request, dispatch_json) }
+}
+
+#[no_mangle]
+/// Dispatches only user/parser-core commands.
+///
+/// # Safety
+///
+/// Same pointer ownership contract as the combined dispatch entrypoint.
+pub unsafe extern "C" fn lanzouyou_parser_dispatch(request: *const c_char) -> *mut c_char {
+    unsafe { dispatch_ffi(request, parser_dispatch_json) }
+}
+
+#[no_mangle]
+/// Dispatches only authenticated management-core commands.
+///
+/// # Safety
+///
+/// Same pointer ownership contract as the combined dispatch entrypoint.
+pub unsafe extern "C" fn lanzouyou_management_dispatch(request: *const c_char) -> *mut c_char {
+    unsafe { dispatch_ffi(request, management_dispatch_json) }
+}
+
+unsafe fn dispatch_ffi(request: *const c_char, dispatcher: fn(&str) -> String) -> *mut c_char {
     let result = catch_unwind(AssertUnwindSafe(|| {
         if request.is_null() {
             return failure_json(CoreError::new("invalid_request", "请求指针为空", false));
         }
         let request = unsafe { CStr::from_ptr(request) };
         match request.to_str() {
-            Ok(text) => dispatch_json(text),
+            Ok(text) => dispatcher(text),
             Err(_) => failure_json(CoreError::new("invalid_request", "请求不是 UTF-8", false)),
         }
     }))
@@ -84,6 +108,22 @@ mod tests {
             .to_owned();
         unsafe { lanzouyou_free(pointer) };
         assert!(text.contains("invalid_request"));
+    }
+
+    #[test]
+    fn test_ffi_reaches_every_command_schema_without_side_effects() {
+        let commands = crate::model::command_schema_samples();
+        assert_eq!(commands.len(), 110);
+        crate::dispatch::with_validation_only(|| {
+            for command in commands {
+                let response = call_ffi(command);
+                assert_eq!(response["ok"], true, "FFI rejected command: {command}");
+                assert_eq!(
+                    response["data"]["validated"], true,
+                    "FFI validation route missed command: {command}"
+                );
+            }
+        });
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub fn api_json(body: &str) -> CoreResult<Value> {
             let message = value
                 .get("inf")
                 .or_else(|| value.get("info"))
+                .or_else(|| value.get("msgs"))
                 .and_then(Value::as_str)
                 .map(sanitize_message)
                 .filter(|text| !text.is_empty())
@@ -115,7 +116,7 @@ pub fn share_record(value: &Value, is_folder: bool) -> CoreResult<ShareRecord> {
         let url = string_field(info, "new_url")?;
         Ok(ShareRecord {
             name,
-            url: absolute_share_url(&url),
+            url: absolute_share_url(&url, optional_string(info, "is_newd").as_deref()),
             password,
             description: optional_string(info, "des").unwrap_or_default(),
         })
@@ -124,12 +125,10 @@ pub fn share_record(value: &Value, is_folder: bool) -> CoreResult<ShareRecord> {
         if share_id == "i" {
             return Err(CoreError::new("not_found", "文件不存在", false));
         }
-        let base = optional_string(info, "is_newd")
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| "https://wws.lanzoui.com".to_owned());
+        let base = optional_string(info, "is_newd");
         Ok(ShareRecord {
             name: String::new(),
-            url: format!("{}/{}", base.trim_end_matches('/'), share_id),
+            url: absolute_share_url(&share_id, base.as_deref()),
             password,
             description: String::new(),
         })
@@ -197,7 +196,11 @@ pub fn ensure_session_html(html: &str) -> CoreResult<()> {
     let password_selector =
         static_selector(r#"input[type="password"], input[name="password"], input[name="passwd"]"#);
     let visible = visible_text(&document);
+    let login_identity_selector = static_selector(
+        r#"input[name="username"]:not([type="hidden"]), input[name="account"]:not([type="hidden"]), input[name="loginName"]:not([type="hidden"])"#,
+    );
     let has_login_form = document.select(&password_selector).next().is_some()
+        && document.select(&login_identity_selector).next().is_some()
         && (visible.contains("登录") || visible.contains("登陆"));
     let has_login_title = ["网盘用户登录", "用户登录", "登录蓝奏云"]
         .iter()
@@ -235,6 +238,7 @@ pub fn account_surface(mypower_html: &str, huiyuan_html: &str) -> CoreResult<Val
 
 fn membership_profile(document: &Html) -> Value {
     let status = structured_value(document, &["会员状态", "我的会员", "账号级别", "会员等级"]);
+    let permission = structured_value(document, &["权限"]);
     let level = structured_value(document, &["会员等级", "账号级别"]);
     let expires_at = structured_value(
         document,
@@ -244,23 +248,33 @@ fn membership_profile(document: &Html) -> Value {
     let expired = status
         .as_deref()
         .is_some_and(is_explicit_expired_membership)
+        || permission
+            .as_deref()
+            .is_some_and(is_explicit_expired_membership)
         || expires_at
             .as_deref()
             .is_some_and(membership_date_has_passed);
+    let permission_free = permission
+        .as_deref()
+        .is_some_and(is_explicit_free_membership);
     let state = match status.as_deref() {
         _ if expired => "free",
         Some(value) if is_explicit_free_membership(value) => "free",
         Some(value) if is_explicit_vip_membership(value) => "vip",
-        _ => "unknown",
+        Some(_) => "unknown",
+        None if permission_free => "free",
+        None => permission_badge_state(document).unwrap_or("unknown"),
     };
     let display_name = if expired {
         "会员已过期".to_owned()
+    } else if let Some(status) = status {
+        status
     } else {
-        status.unwrap_or_else(|| match state {
+        match state {
             "vip" => "会员用户".to_owned(),
             "free" => "免费用户".to_owned(),
             _ => "会员状态未知".to_owned(),
-        })
+        }
     };
     let reason = match (state, expired) {
         (_, true) => "蓝奏云个人页返回的会员状态或到期日期表明会员已过期",
@@ -317,6 +331,44 @@ fn is_explicit_vip_membership(value: &str) -> bool {
         && (value.to_ascii_uppercase().contains("VIP") || value.contains("会员"))
 }
 
+/// Reads the identity badge of the `.mf1` 权限 row from its standalone `<b>` node.
+///
+/// The row's merged text can start with the purchase link (`<a><b>SVIP</b></a>`),
+/// which advertises the upgrade rather than the current account, so only `<b>`
+/// nodes without an `<a>` ancestor count as the identity badge.
+fn permission_badge_state(document: &Html) -> Option<&'static str> {
+    let row_selector = static_selector(".mf");
+    let label_selector = static_selector(".mf1");
+    let value_selector = static_selector(".mf2");
+    let badge_selector = static_selector("b");
+    for row in document.select(&row_selector) {
+        let Some(label) = row.select(&label_selector).next().map(element_text) else {
+            continue;
+        };
+        if normalized_label(&label) != normalized_label("权限") {
+            continue;
+        }
+        let Some(value) = row.select(&value_selector).next() else {
+            continue;
+        };
+        for badge in value.select(&badge_selector) {
+            let inside_link = badge
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|ancestor| ancestor.value().name() == "a");
+            if inside_link {
+                continue;
+            }
+            match element_text(badge).to_ascii_uppercase().as_str() {
+                "普" | "普通" => return Some("free"),
+                "VIP" | "SVIP" => return Some("vip"),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 static MEMBERSHIP_DATE_PATTERN: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
         r#"(?x)
@@ -331,7 +383,7 @@ static MEMBERSHIP_DATE_PATTERN: Lazy<Regex> = Lazy::new(|| {
     .expect("membership date regex must be valid")
 });
 
-fn normalized_membership_date(value: &str) -> Option<String> {
+pub(crate) fn normalized_membership_date(value: &str) -> Option<String> {
     let captures = MEMBERSHIP_DATE_PATTERN.captures(value)?;
     let year = captures.name("year")?.as_str().parse::<u32>().ok()?;
     let month = captures.name("month")?.as_str().parse::<u32>().ok()?;
@@ -349,7 +401,7 @@ fn normalized_membership_date(value: &str) -> Option<String> {
     Some(format!("{year:04}-{month:02}-{day:02}"))
 }
 
-fn membership_date_has_passed(value: &str) -> bool {
+pub(crate) fn membership_date_has_passed(value: &str) -> bool {
     let Some(expiry_days) = unix_days_from_iso_date(value) else {
         return false;
     };
@@ -655,6 +707,30 @@ fn structured_value(document: &Html, labels: &[&str]) -> Option<String> {
         }
     }
 
+    let permission_row_selector = static_selector(".mf");
+    let permission_label_selector = static_selector(".mf1");
+    let permission_value_selector = static_selector(".mf2");
+    for row in document.select(&permission_row_selector) {
+        let label = row
+            .select(&permission_label_selector)
+            .next()
+            .map(element_text);
+        let value = row
+            .select(&permission_value_selector)
+            .next()
+            .map(element_text);
+        if let (Some(label), Some(value)) = (label, value) {
+            if labels
+                .iter()
+                .any(|candidate| normalized_label(&label) == normalized_label(candidate))
+            {
+                if let Some(value) = public_value(&value) {
+                    return Some(value);
+                }
+            }
+        }
+    }
+
     let inline_selector = static_selector("li, p, div, span");
     for element in document.select(&inline_selector) {
         let text = element_text(element);
@@ -843,6 +919,11 @@ pub fn download_page_fields_with_context(
     html: &str,
     context: &str,
 ) -> CoreResult<BTreeMap<String, String>> {
+    // 2026-10 的 `/fn?` 内页同时带 `wp_sign`/`ajaxdata` 和 `data:{...}`；OpenList 对这类页面
+    // 用 `parseFnPage` 直接构造表单（`websign=2`），所以 `wp_sign` 存在时优先它。
+    if let Some(fields) = fn_downprocess_fields(context).or_else(|| fn_downprocess_fields(html)) {
+        return Ok(fields);
+    }
     if let Ok(fields) = js_data_fields_with_context(html, context) {
         return Ok(fields);
     }
@@ -900,16 +981,47 @@ pub fn iframe_path(html: &str) -> Option<String> {
 }
 
 pub fn ajax_file_id(html: &str) -> Option<String> {
-    capture(html, r#"ajaxm\.php\?file=(\d+)"#)
+    capture(html, r#"ajax(?:file|m)\.php\?file=(\d+)"#)
 }
 
 pub fn ajax_endpoint(html: &str) -> Option<String> {
-    const ENDPOINT: &str = r#"(?:ajax|ajaxm|ajaxfile)\.php(?:\?[^'\"\s]*)?"#;
+    const ENDPOINT: &str =
+        r#"(?:ajax|ajaxm|ajaxfile|filemoreajax|foldermoreajax)\.php(?:\?[^'\"\s]*)?"#;
     let named = format!(r#"(?is)url\s*:\s*['\"]([^'\"]*{ENDPOINT})"#);
     capture(html, &named).or_else(|| {
         let quoted = format!(r#"(?is)['\"]([^'\"]*{ENDPOINT})['\"]"#);
         capture(html, &quoted)
     })
+}
+
+/// 2026-10 改版：文件页把 `ajaxm.php?file=N` / `ajaxfile.php?file=N` 放进 `/fn?` 内页的
+/// `var domain1` / `var domain2` 赋值里，可能是绝对地址。对应 OpenList 的 `fnDomainReg`。
+pub fn fn_ajax_endpoint(html: &str) -> Option<String> {
+    capture(
+        html,
+        r#"(?is)var\s+domain[12]\s*=\s*['\"]([^'\"]*(?:ajaxfile|ajaxm)\.php\?file=\d+[^'\"]*)['\"]"#,
+    )
+}
+
+/// 2026-10 `/fn?` 内页的下载表单：`wp_sign` 为 sign，`ajaxdata` 同时是 `websignkey` 与
+/// `signs`，`websign` 固定 `2`，`kd`/`ves` 固定 `1`。对应 OpenList `parseFnPage`。
+pub fn fn_downprocess_fields(html: &str) -> Option<BTreeMap<String, String>> {
+    let sign = capture_variable(html, "wp_sign")?;
+    if sign.is_empty() {
+        return None;
+    }
+    let ajaxdata = capture_variable(html, "ajaxdata").unwrap_or_default();
+    let mut fields = BTreeMap::new();
+    fields.insert("action".to_owned(), "downprocess".to_owned());
+    fields.insert("sign".to_owned(), sign);
+    fields.insert("websign".to_owned(), "2".to_owned());
+    fields.insert("kd".to_owned(), "1".to_owned());
+    fields.insert("ves".to_owned(), "1".to_owned());
+    if !ajaxdata.is_empty() {
+        fields.insert("websignkey".to_owned(), ajaxdata.clone());
+        fields.insert("signs".to_owned(), ajaxdata);
+    }
+    Some(fields)
 }
 
 pub fn function_block(html: &str, name: &str) -> Option<String> {
@@ -987,7 +1099,7 @@ pub fn function_block(html: &str, name: &str) -> Option<String> {
 
 pub fn recycle_items(html: &str) -> CoreResult<Vec<CloudItem>> {
     let folder_regex = Regex::new(
-        r#"(?is)folder_id=(\d+)[^>]*>[^<]*(?:&nbsp;)?\s*([^<]+?)\.{0,3}</a>.*?<td[^>]*>([^<]*)</td>.*?<td[^>]*>([^<]*)</td>"#,
+        r#"(?is)folder_id=(\d+)[^>]*>([^<]*)</a>.*?<td[^>]*>([^<]*)</td>.*?<td[^>]*>([^<]*)</td>"#,
     )
     .map_err(|_| CoreError::parse("回收站解析规则初始化失败"))?;
     let file_regex = Regex::new(
@@ -996,7 +1108,12 @@ pub fn recycle_items(html: &str) -> CoreResult<Vec<CloudItem>> {
     .map_err(|_| CoreError::parse("回收站解析规则初始化失败"))?;
     let mut items = Vec::new();
     for capture in folder_regex.captures_iter(html) {
-        let mut item = CloudItem::folder(capture[1].to_owned(), clean_html_text(&capture[2]));
+        let label = clean_html_text(&capture[2]);
+        let name = label
+            .strip_suffix("...")
+            .unwrap_or(label.as_str())
+            .to_owned();
+        let mut item = CloudItem::folder(capture[1].to_owned(), name);
         item.size = Some(clean_html_text(&capture[3]));
         item.modified_at = Some(clean_html_text(&capture[4]));
         item.is_recycle = true;
@@ -1030,10 +1147,23 @@ fn capture(text: &str, pattern: &str) -> Option<String> {
 
 fn capture_variable(html: &str, name: &str) -> Option<String> {
     let pattern = format!(
-        r#"(?:var|let|const)\s+{}\s*=\s*['\"]?([^;'\"]+)"#,
+        r#"(?:(?:var|let|const)\s+)?\b{}\s*=\s*['\"]?([^;'\"]*)"#,
         regex::escape(name)
     );
-    capture(html, &pattern)
+    let regex = Regex::new(&pattern).ok()?;
+    // OpenList 的 findJSVarFunc 取最后一个非空赋值，因为 /fn? 内页会先声明一次
+    // 再在分支里覆盖；这里保持同一取法，空串一律忽略。
+    let mut last = None;
+    for captures in regex.captures_iter(html) {
+        let Some(value) = captures.get(1).map(|value| value.as_str().trim()) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        last = Some(value.to_owned());
+    }
+    last
 }
 
 fn legacy_downprocess_fields(html: &str) -> Option<BTreeMap<String, String>> {
@@ -1046,14 +1176,13 @@ fn legacy_downprocess_fields(html: &str) -> Option<BTreeMap<String, String>> {
         for pair in pair_regex.captures_iter(body) {
             fields.insert(pair[1].to_owned(), legacy_js_value(html, pair[2].trim()));
         }
-        if fields.get("action").map(String::as_str) == Some("downprocess") {
-            if best
+        if fields.get("action").map(String::as_str) == Some("downprocess")
+            && best
                 .as_ref()
                 .map(|(len, _)| body.len() > *len)
                 .unwrap_or(true)
-            {
-                best = Some((body.len(), fields));
-            }
+        {
+            best = Some((body.len(), fields));
         }
     }
     let mut fields = best.map(|(_, fields)| fields).unwrap_or_default();
@@ -1157,12 +1286,24 @@ fn sanitize_message(value: &str) -> String {
         .collect()
 }
 
-fn absolute_share_url(value: &str) -> String {
-    if value.starts_with("http://") || value.starts_with("https://") {
-        value.to_owned()
-    } else {
-        format!("https://pan.lanzoui.com/{}", value.trim_start_matches('/'))
+fn absolute_share_url(value: &str, candidate_origin: Option<&str>) -> String {
+    let path = value.trim();
+    if path.starts_with("http://") || path.starts_with("https://") {
+        return path.to_owned();
     }
+    if path.starts_with("//") {
+        return format!("https:{path}");
+    }
+    let origin = candidate_origin
+        .and_then(|value| reqwest::Url::parse(value).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|| "https://pan.lanzoui.com".to_owned());
+    format!(
+        "{}/{}",
+        origin.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
 }
 
 fn trusted_icon_url(value: &str) -> Option<String> {
@@ -1198,6 +1339,13 @@ fn clean_html_text(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_current_accounts_login_error_uses_the_official_msgs_field() {
+        let error = super::api_json(r#"{"zt":0,"msgs":"密码错误，请重试","usename":"fixture"}"#)
+            .unwrap_err();
+        assert_eq!(error.message, "密码错误，请重试");
+        assert_eq!(error.code, "remote_error");
+    }
     use super::*;
 
     #[test]
@@ -1211,6 +1359,101 @@ mod tests {
             (
                 r#"$.ajax({type:'post',url:'/ajaxfile.php?file=315614084',data:{action:'downprocess'}});"#,
                 "/ajaxfile.php?file=315614084",
+            ),
+        ] {
+            assert_eq!(ajax_endpoint(html).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_ajax_file_id_accepts_ajaxfile_family() {
+        assert_eq!(ajax_file_id("'/ajaxm.php?file=42'").as_deref(), Some("42"));
+        assert_eq!(
+            ajax_file_id("'/ajaxfile.php?file=315614084'").as_deref(),
+            Some("315614084")
+        );
+    }
+
+    #[test]
+    fn test_find_js_var_prefers_last_non_empty_assignment() {
+        let reassigned = "var kdns =1; if (typeof(killdns)=='undefined'){ var kdns = 0; }";
+        assert_eq!(capture_variable(reassigned, "kdns").as_deref(), Some("0"));
+        let sign = "var wp_sign='first'; var wp_sign=''; var wp_sign='last';";
+        assert_eq!(capture_variable(sign, "wp_sign").as_deref(), Some("last"));
+        let trailing_empty = "var sasign='only'; var sasign='';";
+        assert_eq!(
+            capture_variable(trailing_empty, "sasign").as_deref(),
+            Some("only")
+        );
+        let unrelated = "if (typeof(killdns)=='undefined'){ var kdns = 0; } var kdns = 1;";
+        assert_eq!(capture_variable(unrelated, "kdns").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn test_fn_downprocess_fields_match_current_fn_page_contract() {
+        let html = "var wp_sign = 'AmRUag8_bBjcCCwo1ADAFOQdvATMFbwI4'; var ajaxdata = 'Ny4g'; var kdns = 1; \
+                    if (typeof(killdns)=='undefined'){ var kdns = 0; } \
+                    data : { 'action':'downprocess','websignkey':ajaxdata,'signs':ajaxdata,'sign':wp_sign,'websign':'1','kd':kdns,'ves':1 }";
+        let fields = fn_downprocess_fields(html).unwrap();
+        assert_eq!(fields["action"], "downprocess");
+        assert_eq!(fields["sign"], "AmRUag8_bBjcCCwo1ADAFOQdvATMFbwI4");
+        assert_eq!(fields["websignkey"], "Ny4g");
+        assert_eq!(fields["signs"], "Ny4g");
+        assert_eq!(fields["websign"], "2");
+        assert_eq!(fields["kd"], "1");
+        assert_eq!(fields["ves"], "1");
+        assert_eq!(
+            fn_downprocess_fields("<script>var other='x';</script>"),
+            None
+        );
+
+        // 页面上出现 `wp_sign` 时，OpenList `parseFnPage` 优先于页面里的 data 对象。
+        let with_data = super::download_page_fields_with_context(html, html).unwrap();
+        assert_eq!(with_data["websign"], "2");
+        assert_eq!(with_data["sign"], "AmRUag8_bBjcCCwo1ADAFOQdvATMFbwI4");
+        assert_eq!(with_data["kd"], "1");
+    }
+
+    #[test]
+    fn share_record_preserves_origin_family_and_full_share_paths() {
+        let folder = serde_json::json!({"info":{
+            "name":"folder", "new_url":"/s/demo/subpath?pwd=abc",
+            "is_newd":"https://wwop.lanzoul.com/s/old"
+        }});
+        let record = share_record(&folder, true).unwrap();
+        assert_eq!(
+            record.url,
+            "https://wwop.lanzoul.com/s/demo/subpath?pwd=abc"
+        );
+        let file = serde_json::json!({"info":{
+            "f_id":"i12345", "is_newd":"https://sample.lanzoux.com/user/folder"
+        }});
+        let record = share_record(&file, false).unwrap();
+        assert_eq!(record.url, "https://sample.lanzoux.com/i12345");
+        let protocol_relative = serde_json::json!({"info":{
+            "name":"folder", "new_url":"//new.lanzouw.com/s/demo"
+        }});
+        assert_eq!(
+            share_record(&protocol_relative, true).unwrap().url,
+            "https://new.lanzouw.com/s/demo"
+        );
+        let full_url = serde_json::json!({"info":{"f_id":"https://www.lanzouq.com/s/new"}});
+        assert_eq!(
+            share_record(&full_url, false).unwrap().url,
+            "https://www.lanzouq.com/s/new"
+        );
+    }
+
+    #[test]
+    fn directory_ajax_endpoints_share_the_generic_parser() {
+        for (html, expected) in [
+            (
+                r#"$.ajax({url:'/filemoreajax.php?file=3156'});"#,
+                "/filemoreajax.php?file=3156",
+            ),
+            (
+                r#"$.ajax({url:'foldermoreajax.php?file=23'});"#,
+                "foldermoreajax.php?file=23",
             ),
         ] {
             assert_eq!(ajax_endpoint(html).as_deref(), Some(expected));
@@ -1379,7 +1622,37 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert!(items.iter().all(|item| item.is_recycle));
         assert_eq!(items[0].id, "42");
+        assert_eq!(items[0].name, "docs");
         assert_eq!(items[1].name, "report.txt");
+    }
+
+    #[test]
+    fn test_recycle_items_keeps_full_folder_name_before_metadata_cells() {
+        let html = r#"
+          <a href="?item=recycle&folder_id=42">old folder&nbsp;x</a><td>1.2M</td><td>2026-09-30</td>
+        "#;
+        let items = recycle_items(html).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "42");
+        assert_eq!(items[0].name, "old folder x");
+        assert_eq!(items[0].size.as_deref(), Some("1.2M"));
+        assert_eq!(items[0].modified_at.as_deref(), Some("2026-09-30"));
+        assert!(items[0].is_folder);
+        assert!(items[0].is_recycle);
+    }
+
+    #[test]
+    fn test_recycle_items_only_strips_official_three_dot_marker() {
+        let html = r#"
+          <a href="?folder_id=1">backup.</a><td>0</td><td>2026-09-30</td>
+          <a href="?folder_id=2">notes..</a><td>0</td><td>2026-09-30</td>
+          <a href="?folder_id=3">docs...</a><td>0</td><td>2026-09-30</td>
+        "#;
+        let items = recycle_items(html).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].name, "backup.");
+        assert_eq!(items[1].name, "notes..");
+        assert_eq!(items[2].name, "docs");
     }
 
     #[test]
@@ -1462,6 +1735,141 @@ mod tests {
         )
         .unwrap();
         assert_eq!(expired_by_label["membershipProfile"]["state"], "free");
+    }
+
+    // Former plain-text SVIP/普通 fixture was hypothetical, not official paid-account evidence.
+    #[test]
+    fn test_account_surface_reads_mf_permission_svip_as_member() {
+        let mypower = r#"
+          <html><body>
+            <div class="mf">
+              <div class="mf1">权限：</div>
+              <div class="mf2"><b>SVIP</b><font>3</font>级（升级加速已开启）（优质下载线路）</div>
+            </div>
+          </body></html>
+        "#;
+
+        let value = account_surface(mypower, "<div>会员增值服务</div>").unwrap();
+
+        assert_eq!(value["membershipProfile"]["state"], "vip");
+    }
+
+    // The paid <b> identity below is synthetic; explicit table fields remain independently tested.
+    #[test]
+    fn test_account_surface_keeps_structured_fields_when_mf_permission_is_present() {
+        let mypower = r#"
+          <html><body>
+            <div class="mf">
+              <div class="mf1">权限：</div>
+              <div class="mf2"><b>SVIP</b><font>3</font>级（升级加速已开启）（优质下载线路）</div>
+            </div>
+            <table>
+              <tr><th>会员状态</th><td>SVIP会员</td></tr>
+              <tr><th>会员等级</th><td>SVIP 3</td></tr>
+              <tr><th>会员到期</th><td>2099-08-01</td></tr>
+              <tr><th>下载速度</th><td>高速</td></tr>
+            </table>
+          </body></html>
+        "#;
+
+        let value = account_surface(mypower, "<div>会员增值服务</div>").unwrap();
+
+        assert_eq!(value["membershipProfile"]["state"], "vip");
+        assert_eq!(value["membershipProfile"]["level"], "SVIP 3");
+        assert_eq!(value["membershipProfile"]["expiresAt"], "2099-08-01");
+        assert!(value["facts"].as_array().unwrap().iter().any(|fact| {
+            fact["id"] == "downloadSpeed" && fact["known"] == true && fact["value"] == "高速"
+        }));
+    }
+
+    #[test]
+    fn test_account_surface_permission_badge_purchase_link_before_free_is_free() {
+        let mypower = r#"
+          <div class="mf"><div class="mf1">权限：</div>
+            <div class="mf2"><a href="?item=profile&amp;action=huiyuan">SVIP</a>
+              <b>普</b><font>0</font>级<span class="txtgray">(升级加速已开启)</span>
+            </div>
+          </div>
+        "#;
+        let value = account_surface(mypower, "<div>会员增值服务</div>").unwrap();
+        assert_eq!(value["membershipProfile"]["state"], "free");
+    }
+
+    #[test]
+    fn test_account_surface_permission_badge_svip_identity_is_vip() {
+        // Hypothetical paid-account badge; no official paid-account DOM was observed.
+        let mypower = r#"
+          <div class="mf"><div class="mf1">权限：</div>
+            <div class="mf2"><b>SVIP</b><font>3</font>级</div>
+          </div>
+        "#;
+        let value = account_surface(mypower, "<div>会员增值服务</div>").unwrap();
+        assert_eq!(value["membershipProfile"]["state"], "vip");
+    }
+
+    #[test]
+    fn test_account_surface_permission_badge_purchase_link_only_is_unknown() {
+        let purchase_link = r#"
+          <div class="mf"><div class="mf1">权限：</div>
+            <div class="mf2"><a href="?item=profile&amp;action=huiyuan">SVIP</a>
+              <span>开通会员</span>
+            </div>
+          </div>
+        "#;
+        let value = account_surface(purchase_link, "<div>会员增值服务</div>").unwrap();
+        assert_eq!(value["membershipProfile"]["state"], "unknown");
+
+        let nested_badge_link = r#"
+          <div class="mf"><div class="mf1">权限：</div>
+            <div class="mf2"><a href="?item=profile&amp;action=huiyuan"><b>SVIP</b></a>
+              <span>开通会员</span>
+            </div>
+          </div>
+        "#;
+        let value = account_surface(nested_badge_link, "<div>会员增值服务</div>").unwrap();
+        assert_eq!(value["membershipProfile"]["state"], "unknown");
+    }
+
+    #[test]
+    fn test_account_surface_does_not_treat_mf_offers_or_inactive_membership_as_vip() {
+        let offer = account_surface(
+            r#"
+              <div class="mf">
+                <div class="mf1">权限：</div>
+                <div class="mf2">普通，0级（开通SVIP享加速）（优质下载线路推荐）</div>
+              </div>
+            "#,
+            "<div>会员增值服务</div>",
+        )
+        .unwrap();
+        assert_eq!(offer["membershipProfile"]["state"], "unknown");
+
+        let inactive = account_surface(
+            r#"
+              <div class="mf">
+                <div class="mf1">权限：</div>
+                <div class="mf2"><a href="?item=profile&amp;action=huiyuan">SVIP</a>
+                  <b>普</b><font>0</font>级（开通SVIP享加速）
+                </div>
+              </div>
+            "#,
+            "<div>会员增值服务</div>",
+        )
+        .unwrap();
+        assert_eq!(inactive["membershipProfile"]["state"], "free");
+
+        let expired = account_surface(
+            r#"
+              <table><tr><th>会员状态</th><td>VIP会员已过期</td></tr></table>
+              <div class="mf">
+                <div class="mf1">权限：</div>
+                <div class="mf2"><b>普</b><font>0</font>级（续费享优惠）</div>
+              </div>
+            "#,
+            "<div>会员增值服务</div>",
+        )
+        .unwrap();
+        assert_eq!(expired["membershipProfile"]["state"], "free");
     }
 
     #[test]

@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::Mutex;
 
 use once_cell::sync::OnceCell;
@@ -15,10 +17,66 @@ use crate::{
 
 static SESSION: OnceCell<Mutex<SessionClient>> = OnceCell::new();
 static LIBRARY: OnceCell<LibraryService> = OnceCell::new();
+static PREMIUM: OnceCell<Mutex<crate::premium::PremiumClient>> = OnceCell::new();
+
+#[cfg(test)]
+thread_local! {
+    static VALIDATION_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_validation_only<T>(action: impl FnOnce() -> T) -> T {
+    VALIDATION_ONLY.with(|flag| {
+        let previous = flag.replace(true);
+        let result = action();
+        flag.set(previous);
+        result
+    })
+}
+
+#[cfg(test)]
+fn validation_only() -> bool {
+    VALIDATION_ONLY.with(Cell::get)
+}
+
+#[derive(Clone, Copy)]
+enum CoreScope {
+    Combined,
+    Parser,
+    Management,
+}
 
 pub fn dispatch_json(request: &str) -> String {
+    dispatch_json_scoped(request, CoreScope::Combined)
+}
+
+pub fn parser_dispatch_json(request: &str) -> String {
+    dispatch_json_scoped(request, CoreScope::Parser)
+}
+
+pub fn management_dispatch_json(request: &str) -> String {
+    dispatch_json_scoped(request, CoreScope::Management)
+}
+
+fn dispatch_json_scoped(request: &str, scope: CoreScope) -> String {
     let envelope = match serde_json::from_str::<Command>(request) {
-        Ok(command) => execute_global(command),
+        Ok(command) if command_allowed_in_scope(&command, scope) => {
+            #[cfg(test)]
+            if validation_only() {
+                Envelope::success(json!({"validated": true}))
+            } else {
+                execute_global(command)
+            }
+            #[cfg(not(test))]
+            {
+                execute_global(command)
+            }
+        }
+        Ok(_) => Envelope::failure(CoreError::new(
+            "unsupported_core_command",
+            "该命令不属于当前独立核心",
+            false,
+        )),
         Err(_) => Envelope::failure(CoreError::new(
             "invalid_request",
             "请求 JSON 或 op 无效",
@@ -30,13 +88,28 @@ pub fn dispatch_json(request: &str) -> String {
     })
 }
 
+fn command_allowed_in_scope(command: &Command, scope: CoreScope) -> bool {
+    match scope {
+        CoreScope::Combined => true,
+        CoreScope::Parser => command.is_parser_core(),
+        CoreScope::Management => command.is_management_core(),
+    }
+}
+
 fn execute_global(command: Command) -> Envelope {
     let control = match &command {
+        Command::Feedback { command } => Some(crate::feedback::execute(command.clone())),
+        Command::GithubAccount { command } => Some(crate::github_account::execute(command.clone())),
+        Command::LzpMarket { command } => Some(crate::lzpmarket::execute(command.clone())),
+        Command::LzpMarketCatalog { command } => {
+            Some(crate::lzpmarket_catalog::execute(command.clone()))
+        }
         Command::AppUpdateCheck {
             current_version,
             prefer_mirror,
+            channel,
         } => Some(
-            update::check_android(current_version, *prefer_mirror).and_then(|info| {
+            update::check_app(current_version, *prefer_mirror, *channel).and_then(|info| {
                 serde_json::to_value(info)
                     .map_err(|_| CoreError::new("internal_error", "更新信息序列化失败", false))
             }),
@@ -61,9 +134,13 @@ fn execute_global(command: Command) -> Envelope {
             library::resume_transfer_if_present(operation_id)
                 .and_then(|_| operation::resume(operation_id)),
         ),
-        Command::OperationCancel { operation_id } => Some(
-            library::cancel_transfer_if_present(operation_id)
-                .and_then(|_| operation::cancel(operation_id)),
+        Command::OperationCancel {
+            operation_id,
+            preserve_partial,
+        } => Some(
+            operation::cancel_with_preserve(operation_id, *preserve_partial).and_then(|status| {
+                library::cancel_transfer_if_present(operation_id).map(|_| status)
+            }),
         ),
         Command::OperationForget { operation_id } => Some(
             library::forget_transfer_if_present(operation_id)
@@ -90,11 +167,93 @@ fn execute_global_operation(
     command: Command,
     operation: Option<&OperationHandle>,
 ) -> CoreResult<Value> {
+    let command = match command {
+        Command::LzpMarketProjects { command } => {
+            return crate::lzpmarket_projects::execute(
+                command,
+                &crate::lzpmarket_projects::NativeAssetFetcher,
+                operation,
+            )
+        }
+        command => command,
+    };
+    // Multi-account premium save carries its own explicit account plan and must
+    // never enter the process-wide premium session lock.
+    if matches!(command, Command::PremiumAccountSave { .. }) {
+        if let Command::PremiumAccountSave { plan, .. } = command {
+            return crate::premium::save::execute(plan, operation);
+        }
+    }
+    if matches!(command, Command::PremiumAccountLogin { .. }) {
+        if let Command::PremiumAccountLogin { account, password } = command {
+            return crate::premium::save::login_once(&account, &password);
+        }
+    }
+    if matches!(command, Command::PremiumAccountCheck { .. }) {
+        if let Command::PremiumAccountCheck { accounts } = command {
+            return crate::premium::save::check_accounts(&accounts);
+        }
+    }
+    if let Command::Cloud { provider, command } = command {
+        let command = crate::cloud_driver::ordinary_command(*command)?;
+        return match provider {
+            crate::cloud_driver::CloudProvider::Ordinary => execute_ordinary(command, operation),
+            crate::cloud_driver::CloudProvider::Premium => {
+                execute_premium(command, operation, true)
+            }
+        };
+    }
     if command.is_library() {
         return LIBRARY
             .get_or_init(LibraryService::new)
             .execute(command, operation);
     }
+    if command.is_premium() {
+        return execute_premium(command, operation, false);
+    }
+    execute_ordinary(command, operation)
+}
+
+fn execute_premium(
+    command: Command,
+    operation: Option<&OperationHandle>,
+    unified: bool,
+) -> CoreResult<Value> {
+    let changes_authorization = matches!(
+        &command,
+        Command::Login { .. }
+            | Command::RestoreSession { .. }
+            | Command::Logout
+            | Command::PremiumLogin { .. }
+            | Command::PremiumRestoreSession { .. }
+            | Command::PremiumLogout
+    );
+    let premium =
+        PREMIUM.get_or_try_init(|| crate::premium::PremiumClient::new().map(Mutex::new))?;
+    let mut premium = premium
+        .lock()
+        .map_err(|_| CoreError::new("internal_error", "优享会话状态锁已损坏", false))?;
+    let result = if unified {
+        crate::cloud_driver::execute_premium(&mut premium, command, operation)
+    } else {
+        match command {
+            Command::PremiumSettings { command } => premium.settings_action(command),
+            command => premium.execute(command),
+        }
+    };
+    if let Err(error) = &result {
+        if error.code == "session_expired" {
+            premium.clear();
+            library::set_premium_authorization(premium.public_authorization());
+        }
+    }
+    if changes_authorization {
+        library::set_premium_authorization(premium.public_authorization());
+    }
+    result
+}
+
+fn execute_ordinary(command: Command, operation: Option<&OperationHandle>) -> CoreResult<Value> {
     let session = SESSION.get_or_try_init(|| SessionClient::new().map(Mutex::new))?;
     let mut session = session
         .lock()
@@ -110,16 +269,35 @@ fn execute_global_operation(
 
 fn operation_for_command(command: &Command) -> CoreResult<Option<OperationHandle>> {
     match command {
-        Command::Upload { operation_id, .. } => {
+        Command::LzpMarketProjects {
+            command:
+                crate::lzpmarket_projects::LzpMarketProjectsAction::GithubDiscover {
+                    operation_id, ..
+                },
+        } => operation::begin(operation_id.as_deref(), OperationKind::GithubMarketDiscover),
+        Command::LzpMarketProjects {
+            command:
+                crate::lzpmarket_projects::LzpMarketProjectsAction::GithubPublish {
+                    operation_id, ..
+                },
+        } => operation::begin(operation_id.as_deref(), OperationKind::GithubMarketPublish),
+        Command::LibraryWorkspaceCall { command, .. } => operation_for_command(command),
+        Command::Cloud { command, .. } => operation_for_command(command),
+        Command::Upload { operation_id, .. } | Command::UploadFragmented { operation_id, .. } => {
             operation::begin(operation_id.as_deref(), OperationKind::Upload)
         }
         Command::UploadDirectory { operation_id, .. } => {
             operation::begin(operation_id.as_deref(), OperationKind::DirectoryUpload)
         }
+        Command::PremiumAccountSave { operation_id, .. } => {
+            operation::begin(operation_id.as_deref(), OperationKind::PremiumSave)
+        }
         Command::ReplaceFile { operation_id, .. } => {
             operation::begin(operation_id.as_deref(), OperationKind::ReplaceFile)
         }
-        Command::Download { operation_id, .. } | Command::LibraryDownload { operation_id, .. } => {
+        Command::Download { operation_id, .. }
+        | Command::LibraryDownload { operation_id, .. }
+        | Command::FragmentDownload { operation_id, .. } => {
             operation::begin(operation_id.as_deref(), OperationKind::Download)
         }
         Command::LibrarySearch { operation_id, .. } => {
@@ -130,6 +308,9 @@ fn operation_for_command(command: &Command) -> CoreResult<Option<OperationHandle
         }
         Command::CatalogDownload { operation_id, .. } => {
             operation::begin(operation_id.as_deref(), OperationKind::Download)
+        }
+        Command::CatalogCollect { operation_id, .. } => {
+            operation::begin(operation_id.as_deref(), OperationKind::LibraryCollect)
         }
         _ => Ok(None),
     }
@@ -148,8 +329,24 @@ pub(crate) fn execute(
     operation: Option<&OperationHandle>,
 ) -> CoreResult<Value> {
     match command {
-        Command::Login { account, password } => session.login(&account, &password),
-        Command::RestoreSession { cookie } => session.restore(&cookie),
+        Command::Cloud { .. } => Err(CoreError::invalid("云盘驱动命令必须由所选驱动执行")),
+        Command::StaticIndexImport { .. }
+        | Command::StaticIndexList { .. }
+        | Command::StaticIndexSelect { .. }
+        | Command::StaticIndexDelete { .. }
+        | Command::StaticIndexSetEnabled { .. } => {
+            Err(CoreError::invalid("静态索引命令必须由公共软件库执行"))
+        }
+        Command::Login { account, password } => {
+            let result = session.login(&account, &password)?;
+            library::set_premium_authorization(library::PremiumAuthorization::default());
+            Ok(result)
+        }
+        Command::RestoreSession { cookie } => {
+            let result = session.restore(&cookie)?;
+            library::set_premium_authorization(library::PremiumAuthorization::default());
+            Ok(result)
+        }
         Command::Logout => session.logout(),
         Command::SessionInfo => Ok(session.session_info()),
         Command::List {
@@ -177,6 +374,10 @@ pub(crate) fn execute(
         Command::ShareInfo { id, is_folder } => session.share_info(&id, is_folder),
         Command::GetDescription { id, is_folder } => session.get_description(&id, is_folder),
         Command::AccountCapabilities => session.account_capabilities(),
+        Command::AccountSettings { command } => session.settings_action(
+            serde_json::from_value(command)
+                .map_err(|_| CoreError::invalid("普通版设置指令无效"))?,
+        ),
         Command::SetPassword {
             id,
             is_folder,
@@ -194,6 +395,29 @@ pub(crate) fn execute(
             kind,
             operation_id: _,
         } => session.upload_with_operation(&folder_id, &path, compat_wrap, kind, operation),
+        Command::UploadFragmented {
+            folder_id,
+            path,
+            checkpoint_directory,
+            mode,
+            split,
+            operation_id: _,
+        } => session.upload_fragmented(
+            &folder_id,
+            &path,
+            mode,
+            &split,
+            operation,
+            &checkpoint_directory,
+        ),
+        Command::FragmentUploadPlan { path, mode, split } => {
+            let plan = session.fragment_upload_plan(&path, mode, &split)?;
+            serde_json::to_value(plan)
+                .map_err(|_| CoreError::new("internal_error", "分片上传计划序列化失败", false))
+        }
+        Command::ProviderCapabilities => Ok(crate::cloud_driver::provider_capabilities(
+            crate::cloud_driver::CloudProvider::Ordinary,
+        )),
         Command::UploadDirectory {
             folder_id,
             path,
@@ -259,6 +483,7 @@ pub(crate) fn execute(
         | Command::SourceRegistryBatchImport { .. }
         | Command::SourceRegistryRetest { .. }
         | Command::SourceRegistryUpdateSource { .. }
+        | Command::SourceRegistryNodeCategoriesSet { .. }
         | Command::SourceRegistryDeleteSources { .. }
         | Command::SourceRegistryCategoryUpsert { .. }
         | Command::SourceRegistryCategoryDelete { .. }
@@ -267,15 +492,25 @@ pub(crate) fn execute(
         | Command::SourceRegistryCompositeDelete { .. }
         | Command::SourceRegistryRulesImport { .. }
         | Command::SourceRegistryRulesFetchImport { .. }
+        | Command::CatalogSourceShare { .. }
+        | Command::SourceSelectionExport { .. }
         | Command::SourceRegistryRulesExport { .. }
+        | Command::SourceRegistryExportSeed { .. }
+        | Command::SourceRegistryRedactSeed { .. }
+        | Command::SourceRegistryInitializeSeed { .. }
         | Command::SourceRegistryRestoreBackup { .. }
         | Command::SourceRegistryRestoreOfficial { .. }
         | Command::SourceRegistryReset { .. }
         | Command::LinkTokenize { .. }
+        | Command::WebInputResolve { .. }
         | Command::LinkRoute { .. }
+        | Command::FragmentInspect { .. }
+        | Command::FragmentResolve { .. }
+        | Command::FragmentDownload { .. }
         | Command::CatalogSummary { .. }
         | Command::CatalogPage { .. }
         | Command::CatalogBrowse { .. }
+        | Command::CatalogMetadata { .. }
         | Command::CatalogSearch { .. }
         | Command::CatalogSearchStart { .. }
         | Command::CatalogSearchRead { .. }
@@ -287,9 +522,24 @@ pub(crate) fn execute(
         | Command::CatalogDescribe { .. }
         | Command::CatalogResolve { .. }
         | Command::CatalogDownload { .. }
+        | Command::CatalogCollect { .. }
+        | Command::CatalogCollection { .. }
         | Command::LibraryProbe { .. }
+        | Command::LibraryVerifyConnection { .. }
+        | Command::LibraryWorkspace { .. }
+        | Command::LibraryWorkspaceCall { .. }
+        | Command::IndexConfigure { .. }
+        | Command::IndexStatus { .. }
+        | Command::IndexStart { .. }
         | Command::LibraryBrowse { .. }
+        | Command::LibraryMetadata { .. }
         | Command::LibrarySearch { .. }
+        | Command::LibrarySearchStart { .. }
+        | Command::LibrarySearchRead { .. }
+        | Command::LibrarySearchPause { .. }
+        | Command::LibrarySearchResume { .. }
+        | Command::LibrarySearchCancel { .. }
+        | Command::LibrarySearchForget { .. }
         | Command::LibraryCollect { .. }
         | Command::LibraryResolve { .. }
         | Command::LibraryDownload { .. }
@@ -300,7 +550,39 @@ pub(crate) fn execute(
         | Command::LibraryRepackageWindows { .. } => {
             return Err(CoreError::invalid("公共软件库命令必须由独立会话执行"))
         }
-        Command::AppUpdateCheck { .. }
+        Command::PremiumLogin { .. }
+        | Command::PremiumRestoreSession { .. }
+        | Command::PremiumSessionInfo
+        | Command::PremiumLogout
+        | Command::PremiumList { .. }
+        | Command::PremiumMkdir { .. }
+        | Command::PremiumRename { .. }
+        | Command::PremiumMove { .. }
+        | Command::PremiumCopy { .. }
+        | Command::PremiumDelete { .. }
+        | Command::PremiumRecycleList { .. }
+        | Command::PremiumRecycleRestore { .. }
+        | Command::PremiumRecyclePurge { .. }
+        | Command::PremiumRecycleEmpty
+        | Command::PremiumShareInfo { .. }
+        | Command::PremiumSetPassword { .. }
+        | Command::PremiumSetDescription { .. }
+        | Command::PremiumDownload { .. }
+        | Command::PremiumUpload { .. }
+        | Command::PremiumTransfer { .. }
+        | Command::PremiumAccountSettings
+        | Command::PremiumAccountSave { .. }
+        | Command::PremiumAccountLogin { .. }
+        | Command::PremiumAccountCheck { .. }
+        | Command::PremiumSettings { .. } => {
+            return Err(CoreError::invalid("优享版命令必须由独立会话执行"))
+        }
+        Command::Feedback { .. }
+        | Command::GithubAccount { .. }
+        | Command::LzpMarket { .. }
+        | Command::LzpMarketProjects { .. }
+        | Command::LzpMarketCatalog { .. }
+        | Command::AppUpdateCheck { .. }
         | Command::RuntimeCapabilities
         | Command::LibraryImportVerificationCookie { .. }
         | Command::OperationStatus { .. }
@@ -319,6 +601,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cloud_driver_session_info_uses_the_selected_provider() {
+        for provider in ["ordinary", "premium"] {
+            let request = json!({"op":"cloud","provider":provider,"command":{"op":"session_info"}})
+                .to_string();
+            let response: Value =
+                serde_json::from_str(&management_dispatch_json(&request)).unwrap();
+            assert_eq!(response["ok"], true, "{provider}: {response}");
+            assert!(response["data"]["authenticated"].is_boolean());
+            assert!(response["data"].get("cookie").is_none());
+            assert!(response["data"].get("token").is_none());
+            let parser: Value = serde_json::from_str(&parser_dispatch_json(&request)).unwrap();
+            assert_eq!(parser["error"]["code"], "unsupported_core_command");
+        }
+    }
+
+    #[test]
+    fn cloud_driver_rejects_non_cloud_operations_before_session_execution() {
+        let response: Value = serde_json::from_str(&management_dispatch_json(
+            r#"{"op":"cloud","provider":"ordinary","command":{"op":"runtime_capabilities"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(response["error"]["code"], "invalid_argument");
+    }
+
+    #[test]
     fn test_execute_session_info_has_no_cookie() {
         let mut session = SessionClient::for_test("http://127.0.0.1:9".to_owned()).unwrap();
         session.cookie = "secret=value".to_owned();
@@ -326,6 +633,21 @@ mod tests {
         let value = execute(&mut session, Command::SessionInfo, None).unwrap();
         assert_eq!(value["authenticated"], true);
         assert!(value.get("cookie").is_none());
+    }
+
+    #[test]
+    fn test_library_verify_connection_rejects_unknown_preset_and_unsafe_origin() {
+        for request in [
+            r#"{"op":"library_verify_connection","origin":"https://www.lanzoux.com","uaPreset":"mobileSafari"}"#,
+            r#"{"op":"library_verify_connection","origin":"http://www.lanzoux.com","uaPreset":"mobileChrome"}"#,
+            r#"{"op":"library_verify_connection","origin":"https://www.lanzoux.com/b123","uaPreset":"mobileChrome"}"#,
+            r#"{"op":"library_verify_connection","origin":"https://example.com","uaPreset":"mobileChrome"}"#,
+        ] {
+            let response: Value = serde_json::from_str(&dispatch_json(request)).unwrap();
+            assert_eq!(response["ok"], false, "{request}");
+            assert_eq!(response["error"]["code"], "invalid_argument", "{request}");
+            assert_eq!(response["error"]["retriable"], false, "{request}");
+        }
     }
 
     #[test]
@@ -412,9 +734,9 @@ mod tests {
         );
         let summary: Value = serde_json::from_str(&summary_raw).unwrap();
         assert_eq!(summary["ok"], true);
-        assert_eq!(summary["data"]["officialCount"], 597);
-        assert_eq!(summary["data"]["compositeCount"], 9);
-        assert_eq!(summary["data"]["nodeCount"], 3_370);
+        assert_eq!(summary["data"]["officialCount"], 2_475);
+        assert_eq!(summary["data"]["compositeCount"], 10);
+        assert_eq!(summary["data"]["nodeCount"], 5_253);
 
         let page_raw = dispatch_json(
             &serde_json::json!({
@@ -426,7 +748,7 @@ mod tests {
         );
         let page: Value = serde_json::from_str(&page_raw).unwrap();
         assert_eq!(page["ok"], true);
-        assert_eq!(page["data"]["total"], 606);
+        assert_eq!(page["data"]["total"], 2_485);
         assert_eq!(page["data"]["nodes"].as_array().unwrap().len(), 200);
         assert_eq!(page["data"]["hasMore"], true);
 
@@ -449,7 +771,7 @@ mod tests {
         );
         let snapshot: Value = serde_json::from_str(&snapshot_raw).unwrap();
         assert_eq!(snapshot["ok"], true);
-        assert_eq!(snapshot["data"]["baselineCount"], 606);
+        assert_eq!(snapshot["data"]["baselineCount"], 2_485);
 
         let preview_raw = dispatch_json(
             &serde_json::json!({
@@ -541,6 +863,63 @@ mod tests {
         );
         download_operation.finish_success();
         operation::forget("catalog-download-kind").unwrap();
+    }
+
+    #[test]
+    fn test_workspace_scoped_download_registers_progress_and_cancellation() {
+        let command = serde_json::from_value::<Command>(serde_json::json!({
+            "op": "library_workspace_call",
+            "storageRoot": "D:\\data",
+            "command": {
+                "op": "library_download",
+                "sourceId": "private-source",
+                "shareUrl": "https://www.lanzouw.com/iworkspace",
+                "destinationDirectory": "downloads",
+                "operationId": "workspace-download-cancellation"
+            }
+        }))
+        .unwrap();
+        let handle = operation_for_command(&command).unwrap().unwrap();
+        let progress = operation::status("workspace-download-cancellation").unwrap();
+        assert_eq!(progress["kind"], "download");
+        assert_eq!(progress["state"], "running");
+        operation::cancel_with_preserve("workspace-download-cancellation", false).unwrap();
+        assert!(handle.check_cancelled().is_err());
+        handle.finish_success();
+        operation::forget("workspace-download-cancellation").unwrap();
+    }
+
+    #[test]
+    fn test_independent_core_dispatchers_reject_cross_core_commands() {
+        let parser_login: Value = serde_json::from_str(&parser_dispatch_json(
+            r#"{"op":"login","account":"a","password":"b"}"#,
+        ))
+        .unwrap();
+        assert_eq!(parser_login["ok"], false);
+        assert_eq!(parser_login["error"]["code"], "unsupported_core_command");
+
+        let management_fragment: Value = serde_json::from_str(&management_dispatch_json(
+            r#"{"op":"fragment_inspect","text":"part:https://www.lanzoux.com/a\npart:https://www.lanzoux.com/b"}"#,
+        ))
+        .unwrap();
+        assert_eq!(management_fragment["ok"], false);
+        assert_eq!(
+            management_fragment["error"]["code"],
+            "unsupported_core_command"
+        );
+
+        let parser_fragment: Value = serde_json::from_str(&parser_dispatch_json(
+            r#"{"op":"fragment_inspect","text":"part:https://www.lanzoux.com/a\npart:https://www.lanzoux.com/b"}"#,
+        ))
+        .unwrap();
+        assert_eq!(parser_fragment["ok"], true);
+        assert_eq!(parser_fragment["data"]["partCount"], 2);
+
+        let management_runtime: Value = serde_json::from_str(&management_dispatch_json(
+            r#"{"op":"runtime_capabilities"}"#,
+        ))
+        .unwrap();
+        assert_eq!(management_runtime["ok"], true);
     }
 
     #[test]

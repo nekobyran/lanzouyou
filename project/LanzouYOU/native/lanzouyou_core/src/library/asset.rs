@@ -12,7 +12,7 @@ use reqwest::{
     redirect::Policy,
     Url,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 
@@ -22,9 +22,26 @@ use super::{
 };
 
 pub(crate) const MAX_ASSET_BYTES: usize = 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ASSET_REDIRECTS: usize = 3;
 const MAX_DECODE_DIMENSION: u32 = 4_096;
 const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AssetPurpose {
+    Image,
+    Icon,
+}
+
+impl AssetPurpose {
+    fn byte_limit(self) -> usize {
+        match self {
+            Self::Image => MAX_IMAGE_BYTES,
+            Self::Icon => MAX_ASSET_BYTES,
+        }
+    }
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,13 +59,45 @@ enum AssetPolicy {
     },
 }
 
-pub(crate) fn fetch_asset(value: &str) -> CoreResult<LibraryAsset> {
-    fetch_asset_with_policy(value, AssetPolicy::Production)
+pub(crate) fn fetch_asset(value: &str, purpose: AssetPurpose) -> CoreResult<LibraryAsset> {
+    if let Some(source) = super::cloud_content::source_for(value)? {
+        return normalize_asset(
+            &super::cloud_content::read_file(&source, purpose.byte_limit())?,
+            purpose,
+        );
+    }
+    if let Ok(candidates) = crate::github_public_transport::candidate_urls(value) {
+        let candidates = candidates
+            .into_iter()
+            .map(|url| url.to_string())
+            .collect::<Vec<_>>();
+        return fetch_public_github_candidates(&candidates, purpose, &AssetPolicy::Production);
+    }
+    fetch_asset_with_policy(value, purpose, AssetPolicy::Production)
 }
 
-fn fetch_asset_with_policy(value: &str, policy: AssetPolicy) -> CoreResult<LibraryAsset> {
+fn fetch_public_github_candidates(
+    candidates: &[String],
+    purpose: AssetPurpose,
+    policy: &AssetPolicy,
+) -> CoreResult<LibraryAsset> {
+    let mut last_error = None;
+    for candidate in candidates {
+        match fetch_asset_with_policy(candidate, purpose, policy.clone()) {
+            Ok(asset) => return Ok(asset),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| CoreError::remote("图标请求失败", true)))
+}
+
+fn fetch_asset_with_policy(
+    value: &str,
+    purpose: AssetPurpose,
+    policy: AssetPolicy,
+) -> CoreResult<LibraryAsset> {
     let initial = validate_asset_syntax(value, &policy)?;
-    let client = build_client(&initial, &policy)?;
+    let mut client = build_client(&initial, &policy)?;
     let mut current = initial.clone();
     let mut redirects = 0usize;
     loop {
@@ -78,8 +127,17 @@ fn fetch_asset_with_policy(value: &str, policy: AssetPolicy) -> CoreResult<Libra
                 .join(location)
                 .map_err(|_| CoreError::parse("图标跳转地址无效"))?;
             let next = validate_asset_syntax(next.as_str(), &policy)?;
-            ensure_same_origin(&initial, &next)?;
             redirects += 1;
+            match resolve_asset_redirect(&current, &next)? {
+                AssetRedirect::SameOrigin => {}
+                AssetRedirect::GithubAvatarCdn => {
+                    // The publisher avatar entry is the one cross-origin hop
+                    // the market needs. The client is rebuilt here, so the new
+                    // host's own address binding is verified before the
+                    // request leaves.
+                    client = build_client(&next, &policy)?;
+                }
+            }
             current = next;
             continue;
         }
@@ -90,10 +148,10 @@ fn fetch_asset_with_policy(value: &str, policy: AssetPolicy) -> CoreResult<Libra
             ));
         }
         let final_url = validate_asset_syntax(response.url().as_str(), &policy)?;
-        ensure_same_origin(&initial, &final_url)?;
-        let media_type = response_media_type(&response)?;
-        let bytes = read_limited(response)?;
-        return normalize_png(&bytes, &media_type);
+        ensure_same_origin(&current, &final_url)?;
+        response_media_type(&response)?;
+        let bytes = read_limited(response, purpose)?;
+        return normalize_asset(&bytes, purpose);
     }
 }
 
@@ -156,23 +214,36 @@ fn build_client(initial: &Url, policy: &AssetPolicy) -> CoreResult<Client> {
         let host = initial
             .host_str()
             .ok_or_else(|| CoreError::invalid("图标地址缺少主机名"))?;
-        let addresses = resolve_public_addresses(host)?;
-        builder = builder.resolve_to_addrs(host, &addresses);
+        let addresses = if super::url::safe_asset_url(initial.as_str()).is_some() {
+            Vec::new()
+        } else {
+            (host, 443)
+                .to_socket_addrs()
+                .map_err(|_| CoreError::remote("无法验证图标主机", true))?
+                .collect()
+        };
+        if let Some(addresses) = asset_address_binding(initial, addresses)? {
+            builder = builder.resolve_to_addrs(host, &addresses);
+        }
     }
     builder.build().map_err(CoreError::from_reqwest)
 }
 
-fn resolve_public_addresses(host: &str) -> CoreResult<Vec<SocketAddr>> {
-    let addresses = (host, 443)
-        .to_socket_addrs()
-        .map_err(|_| CoreError::remote("无法验证图标主机", true))?
-        .collect::<Vec<_>>();
+fn asset_address_binding(
+    initial: &Url,
+    addresses: Vec<SocketAddr>,
+) -> CoreResult<Option<Vec<SocketAddr>>> {
+    // Reuse the driver's exact official icon origins. TLS and same-origin
+    // redirects still authenticate them when a local proxy uses fake IPs.
+    if super::url::safe_asset_url(initial.as_str()).is_some() {
+        return Ok(None);
+    }
     let ips = addresses
         .iter()
         .map(|address| address.ip())
         .collect::<Vec<_>>();
     ensure_public_addresses(&ips)?;
-    Ok(addresses)
+    Ok(Some(addresses))
 }
 
 fn ensure_public_addresses(addresses: &[IpAddr]) -> CoreResult<()> {
@@ -183,13 +254,44 @@ fn ensure_public_addresses(addresses: &[IpAddr]) -> CoreResult<()> {
 }
 
 fn ensure_same_origin(initial: &Url, candidate: &Url) -> CoreResult<()> {
-    if initial.scheme() != candidate.scheme()
-        || initial.host_str() != candidate.host_str()
-        || initial.port_or_known_default() != candidate.port_or_known_default()
-    {
-        return Err(CoreError::invalid("图标跳转离开了初始源"));
+    same_origin(initial, candidate)
+        .then_some(())
+        .ok_or_else(|| CoreError::invalid("图标跳转离开了初始源"))
+}
+
+fn same_origin(left: &Url, right: &Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+/// How one already-validated redirect hop relates to the host it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetRedirect {
+    SameOrigin,
+    GithubAvatarCdn,
+}
+
+/// Decide one redirect hop. A hop that stays on the current host is accepted;
+/// the only accepted cross-host hop is the publisher avatar entry
+/// `github.com/<owner>.png` handing off to `avatars.githubusercontent.com`.
+/// Every other cross-host hop is rejected before the request is made.
+fn resolve_asset_redirect(current: &Url, candidate: &Url) -> CoreResult<AssetRedirect> {
+    if same_origin(current, candidate) {
+        return Ok(AssetRedirect::SameOrigin);
     }
-    Ok(())
+    let avatar_entry = current
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("github.com"))
+        && super::url::is_github_avatar_path(current.path());
+    let avatar_cdn = candidate.scheme() == "https"
+        && candidate
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("avatars.githubusercontent.com"));
+    if avatar_entry && avatar_cdn {
+        return Ok(AssetRedirect::GithubAvatarCdn);
+    }
+    Err(CoreError::invalid("图标跳转离开了初始源"))
 }
 
 fn response_media_type(response: &Response) -> CoreResult<String> {
@@ -216,33 +318,37 @@ fn response_media_type(response: &Response) -> CoreResult<String> {
     }
 }
 
-fn read_limited(mut response: Response) -> CoreResult<Vec<u8>> {
+fn read_limited(mut response: Response, purpose: AssetPurpose) -> CoreResult<Vec<u8>> {
+    let limit = purpose.byte_limit();
     if response
         .headers()
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
-        .is_some_and(|length| length > MAX_ASSET_BYTES as u64)
+        .is_some_and(|length| length > limit as u64)
     {
-        return Err(CoreError::remote("图标响应超过 1 MiB", false));
+        return Err(CoreError::remote("图片响应超过当前用途的大小限制", false));
     }
     let mut bytes = Vec::new();
     response
         .by_ref()
-        .take(MAX_ASSET_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| CoreError::remote("读取图标响应失败", true))?;
-    if bytes.len() > MAX_ASSET_BYTES {
-        return Err(CoreError::remote("图标响应超过 1 MiB", false));
+    if bytes.len() > limit {
+        return Err(CoreError::remote("图片响应超过当前用途的大小限制", false));
     }
     Ok(bytes)
 }
 
-fn normalize_png(bytes: &[u8], _media_type: &str) -> CoreResult<LibraryAsset> {
+fn normalize_asset(bytes: &[u8], purpose: AssetPurpose) -> CoreResult<LibraryAsset> {
     let mut reader = ImageReader::new(Cursor::new(bytes));
     reader = reader
         .with_guessed_format()
         .map_err(|_| CoreError::parse("图标格式无法识别"))?;
+    let format = reader
+        .format()
+        .ok_or_else(|| CoreError::parse("图片格式无法识别"))?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODE_DIMENSION);
     limits.max_image_height = Some(MAX_DECODE_DIMENSION);
@@ -251,6 +357,21 @@ fn normalize_png(bytes: &[u8], _media_type: &str) -> CoreResult<LibraryAsset> {
     let image = reader
         .decode()
         .map_err(|_| CoreError::parse("图标内容无法解码"))?;
+    if matches!(purpose, AssetPurpose::Image) {
+        let media_type = match format {
+            ImageFormat::Png => "image/png",
+            ImageFormat::Jpeg => "image/jpeg",
+            ImageFormat::Gif => "image/gif",
+            ImageFormat::WebP => "image/webp",
+            ImageFormat::Bmp => "image/bmp",
+            ImageFormat::Ico => "image/x-icon",
+            _ => return Err(CoreError::parse("图片格式不受支持")),
+        };
+        return Ok(LibraryAsset {
+            media_type,
+            bytes_base64: STANDARD.encode(bytes),
+        });
+    }
     let image: DynamicImage = if image.width() > 256 || image.height() > 256 {
         image.resize(256, 256, FilterType::Lanczos3)
     } else {
@@ -279,9 +400,10 @@ mod tests {
     use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
 
     use super::{
-        ensure_public_addresses, fetch_asset_with_policy, validate_asset_syntax, AssetPolicy,
-        MAX_ASSET_BYTES,
+        ensure_public_addresses, fetch_asset_with_policy, resolve_asset_redirect,
+        validate_asset_syntax, AssetPolicy, AssetPurpose, AssetRedirect, MAX_ASSET_BYTES,
     };
+    use reqwest::Url;
 
     fn png(width: u32, height: u32) -> Vec<u8> {
         let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
@@ -313,6 +435,59 @@ mod tests {
     }
 
     #[test]
+    fn public_github_asset_candidates_skip_invalid_image_then_stop_at_valid() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let valid = png(32, 32);
+        let server = thread::spawn(move || {
+            let mut deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut index = 0;
+            while index < 3 && std::time::Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(error) => panic!("fixture listener failed: {error}"),
+                };
+                read_request(&mut stream);
+                let body = if index == 0 {
+                    response("image/png", b"<html>not an image</html>")
+                } else {
+                    response("image/png", &valid)
+                };
+                stream.write_all(&body).unwrap();
+                index += 1;
+                if index == 2 {
+                    deadline = std::time::Instant::now() + Duration::from_millis(400);
+                }
+            }
+            index
+        });
+        let candidates = vec![
+            format!("{origin}/first.png"),
+            format!("{origin}/second.png"),
+            format!("{origin}/must-not-be-requested.png"),
+        ];
+        let asset = super::fetch_public_github_candidates(
+            &candidates,
+            AssetPurpose::Icon,
+            &AssetPolicy::Test { origin },
+        )
+        .expect("second candidate is a valid image");
+        assert_eq!(asset.media_type, "image/png");
+        assert_eq!(
+            image::load_from_memory(&STANDARD.decode(asset.bytes_base64).unwrap())
+                .unwrap()
+                .dimensions(),
+            (32, 32)
+        );
+        assert_eq!(server.join().unwrap(), 2);
+    }
+
+    #[test]
     fn test_asset_initial_url_rejects_untrusted_http_credentials_and_explicit_ports() {
         let policy = AssetPolicy::Production;
         for value in [
@@ -331,7 +506,7 @@ mod tests {
         let policy = AssetPolicy::Production;
         for value in [
             "https://cdn.example/image/a.png",
-            "https://www.lanzouw.com/icon.png",
+            "https://www.lanzoux.com/icon.png",
             "https://images.example.org/path/banner.webp?width=1280",
         ] {
             assert!(validate_asset_syntax(value, &policy).is_ok(), "{value}");
@@ -356,6 +531,39 @@ mod tests {
     }
 
     #[test]
+    fn official_image_origins_use_the_same_proxy_route_as_the_driver() {
+        use std::net::SocketAddr;
+        let fake = vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 41)),
+            443,
+        )];
+        for value in [
+            "https://image.dmpdmp.com/image/ico/example.png",
+            "https://images.bakstotre.com/assets/images/type/apk.gif",
+        ] {
+            let url = validate_asset_syntax(value, &AssetPolicy::Production).unwrap();
+            assert!(super::asset_address_binding(&url, fake.clone())
+                .unwrap()
+                .is_none());
+        }
+        for value in [
+            "https://image.dmpdmp.com.evil.test/image/a.png",
+            "https://images.bakstotre.com/private/data.png",
+            "https://cdn.example.org/image.png",
+        ] {
+            let url = validate_asset_syntax(value, &AssetPolicy::Production).unwrap();
+            assert!(super::asset_address_binding(&url, fake.clone()).is_err());
+        }
+        let url = Url::parse("https://cdn.example.org/image.png").unwrap();
+        assert!(super::asset_address_binding(
+            &url,
+            vec![SocketAddr::new("8.8.8.8".parse().unwrap(), 443)]
+        )
+        .unwrap()
+        .is_some());
+    }
+
+    #[test]
     fn test_asset_fetch_follows_legal_same_origin_redirect_and_normalizes_png() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -377,6 +585,7 @@ mod tests {
         });
         let result = fetch_asset_with_policy(
             &format!("{origin}/image/start.png"),
+            AssetPurpose::Image,
             AssetPolicy::Test {
                 origin: origin.clone(),
             },
@@ -390,8 +599,19 @@ mod tests {
         let bytes = STANDARD.decode(result.bytes_base64).unwrap();
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         let decoded = image::load_from_memory(&bytes).unwrap();
-        assert_eq!(decoded.dimensions(), (256, 64));
+        assert_eq!(decoded.dimensions(), (512, 128));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn original_image_preserves_bytes_while_icon_uses_a_thumbnail() {
+        let original = png(1024, 512);
+        let image = super::normalize_asset(&original, AssetPurpose::Image).unwrap();
+        assert_eq!(STANDARD.decode(image.bytes_base64).unwrap(), original);
+        let icon = super::normalize_asset(&original, AssetPurpose::Icon).unwrap();
+        let decoded =
+            image::load_from_memory(&STANDARD.decode(icon.bytes_base64).unwrap()).unwrap();
+        assert_eq!(decoded.dimensions(), (256, 128));
     }
 
     #[test]
@@ -414,6 +634,7 @@ mod tests {
         });
         assert!(fetch_asset_with_policy(
             &format!("{origin}/image/start.png"),
+            AssetPurpose::Icon,
             AssetPolicy::Test {
                 origin: origin.clone(),
             },
@@ -425,6 +646,54 @@ mod tests {
             forbidden.accept(),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
         ));
+    }
+
+    #[test]
+    fn test_asset_redirect_allows_only_the_github_avatar_handoff() {
+        let url = |value: &str| Url::parse(value).unwrap();
+
+        // Same-origin hops, including a same-host path change, stay allowed.
+        assert_eq!(
+            resolve_asset_redirect(
+                &url("https://raw.githubusercontent.com/owner/repo/HEAD/a.png"),
+                &url("https://raw.githubusercontent.com/owner/repo/HEAD/b.png"),
+            )
+            .unwrap(),
+            AssetRedirect::SameOrigin
+        );
+        assert_eq!(
+            resolve_asset_redirect(
+                &url("https://github.com/owner.png"),
+                &url("https://avatars.githubusercontent.com/u/1?s=96"),
+            )
+            .unwrap(),
+            AssetRedirect::GithubAvatarCdn
+        );
+
+        for (from, to) in [
+            ("https://github.com/owner.png", "https://evil.example/u/1"),
+            (
+                "https://github.com/owner/repo",
+                "https://avatars.githubusercontent.com/u/1",
+            ),
+            (
+                "https://raw.githubusercontent.com/owner/repo/HEAD/a.png",
+                "https://avatars.githubusercontent.com/u/1",
+            ),
+            (
+                "https://github.com/owner.png",
+                "http://avatars.githubusercontent.com/u/1",
+            ),
+            (
+                "https://github.com/owner.png",
+                "https://avatars.githubusercontent.com.evil/u/1",
+            ),
+        ] {
+            assert!(
+                resolve_asset_redirect(&url(from), &url(to)).is_err(),
+                "{from} -> {to} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -444,6 +713,7 @@ mod tests {
             });
             assert!(fetch_asset_with_policy(
                 &format!("{origin}/image/a.png"),
+                AssetPurpose::Icon,
                 AssetPolicy::Test {
                     origin: origin.clone(),
                 },

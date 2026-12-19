@@ -12,8 +12,6 @@ use crate::error::{CoreError, CoreResult};
 
 const FOLDER_MARKER: &str = "lanzou-folder=";
 
-const CANONICAL_PUBLIC_ORIGIN: &str = "https://www.lanzouw.com";
-
 #[derive(Clone, Debug)]
 pub(crate) enum SecurityPolicy {
     Production,
@@ -40,14 +38,16 @@ pub(crate) struct ValidatedDirectTarget {
     pub pinned_addresses: Option<Vec<SocketAddr>>,
 }
 
-/// Canonicalize user/catalog share URLs before any public operation applies
-/// the strict request-host policy.
+/// Normalize user/catalog share URLs before any public operation applies the
+/// strict request-host policy.
 ///
-/// Historical Lanzou domains and HTTP links are accepted as input only. The
-/// returned URL is always HTTPS on the single canonical public origin, drops
-/// tracking query/ordinary fragments, and preserves only our bounded virtual
-/// folder fragment. Credentials, explicit ports, IDNs and lookalike hosts are
-/// rejected before a request can be made.
+/// Historical Lanzou domains and HTTP links are accepted as input. Production
+/// output is upgraded to HTTPS while preserving the entered trusted Lanzou
+/// origin so the adaptive route layer can learn and reuse the real source site.
+/// The share identity is reduced to the generic public share path used by Plus:
+/// either the final token or a short alphabetic prefix plus the final token.
+/// Tracking query/ordinary fragments are dropped; only the bounded virtual
+/// folder fragment is retained.
 pub(crate) fn normalize_public_share_url(
     value: &str,
     _policy: &SecurityPolicy,
@@ -63,6 +63,41 @@ pub(crate) fn normalize_public_share_url(
     let parsed =
         Url::parse(&normalized).map_err(|_| CoreError::invalid("请输入有效的蓝奏分享链接"))?;
     let host = parsed.host_str().unwrap_or_default();
+    if matches!(host, "www.ilanzou.com" | "ilanzou.com") {
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.port().is_some()
+            || !parsed.path().starts_with("/s/")
+            || !valid_share_segment(parsed.path().trim_start_matches("/s/"))
+        {
+            return Err(CoreError::invalid("优享分享链接格式无效"));
+        }
+        let mut premium = parsed;
+        premium
+            .set_scheme("https")
+            .map_err(|_| CoreError::invalid("优享分享协议无效"))?;
+        let code = premium
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .map(|(_, value)| value.into_owned())
+            .or_else(|| {
+                premium
+                    .query_pairs()
+                    .find(|(key, _)| key == "pwd")
+                    .map(|(_, value)| value.into_owned())
+            });
+        premium.set_query(None);
+        if let Some(code) = code {
+            premium.query_pairs_mut().append_pair("code", &code);
+        }
+        if premium.fragment().is_some_and(|fragment| {
+            !(fragment.starts_with(FOLDER_MARKER) || fragment.starts_with("lanzou-file="))
+        }) {
+            premium.set_fragment(None);
+        }
+        return Ok(premium.to_string());
+    }
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -74,15 +109,104 @@ pub(crate) fn normalize_public_share_url(
         return Err(CoreError::invalid("请输入有效的蓝奏分享链接"));
     }
 
-    let mut canonical = format!("{CANONICAL_PUBLIC_ORIGIN}{}", parsed.path());
+    let share_path = normalized_share_path(parsed.path())?;
+    let mut output = format!("https://{host}{share_path}");
     if let Some(fragment) = parsed
         .fragment()
         .filter(|fragment| fragment.starts_with(FOLDER_MARKER))
     {
-        canonical.push('#');
-        canonical.push_str(fragment);
+        output.push('#');
+        output.push_str(fragment);
     }
-    Ok(canonical)
+    Ok(output)
+}
+
+fn normalized_share_path(raw_path: &str) -> CoreResult<String> {
+    let mut path = raw_path.trim();
+    while path.ends_with('/') && path.len() > 1 {
+        path = &path[..path.len() - 1];
+    }
+    let parts = path
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(decode_share_segment)
+        .collect::<CoreResult<Vec<_>>>()?;
+    let token = parts
+        .last()
+        .map(String::as_str)
+        .ok_or_else(|| CoreError::invalid("蓝奏分享路径格式无效"))?;
+    let previous = parts
+        .len()
+        .checked_sub(2)
+        .and_then(|index| parts.get(index))
+        .map(String::as_str);
+    if !valid_share_segment(token) && !valid_short_prefixed_share_segment(previous, token) {
+        return Err(CoreError::invalid("蓝奏分享路径格式无效"));
+    }
+
+    let prefix = previous.filter(|value| share_prefix_segment(value));
+
+    Ok(match prefix {
+        Some(prefix) => format!("/{prefix}/{token}"),
+        None => format!("/{token}"),
+    })
+}
+
+fn share_prefix_segment(value: &str) -> bool {
+    (1..=4).contains(&value.len())
+        && value.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && !(value.len() >= 3 && value.as_bytes()[0].eq_ignore_ascii_case(&b'b'))
+}
+
+fn valid_share_segment(value: &str) -> bool {
+    (3..=96).contains(&value.len()) && valid_share_segment_bytes(value)
+}
+
+fn valid_short_prefixed_share_segment(prefix: Option<&str>, value: &str) -> bool {
+    prefix
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("s") || prefix.eq_ignore_ascii_case("u"))
+        && (1..=96).contains(&value.chars().count())
+        && value.chars().all(|character| {
+            character.is_alphanumeric() || matches!(character, '.' | '_' | '~' | '-')
+        })
+}
+
+fn valid_share_segment_bytes(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'-'))
+}
+
+fn decode_share_segment(value: &str) -> CoreResult<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            decoded.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        if index + 2 >= bytes.len() {
+            return Err(CoreError::invalid("蓝奏分享路径格式无效"));
+        }
+        let high = hex_value(bytes[index + 1])
+            .ok_or_else(|| CoreError::invalid("蓝奏分享路径格式无效"))?;
+        let low = hex_value(bytes[index + 2])
+            .ok_or_else(|| CoreError::invalid("蓝奏分享路径格式无效"))?;
+        decoded.push((high << 4) | low);
+        index += 3;
+    }
+    String::from_utf8(decoded).map_err(|_| CoreError::invalid("蓝奏分享路径格式无效"))
+}
+
+fn hex_value(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub(crate) fn validate_page_url(value: &str, policy: &SecurityPolicy) -> CoreResult<Url> {
@@ -281,8 +405,39 @@ pub(crate) fn safe_asset_url(value: &str) -> Option<String> {
     }
     let host = parsed.host_str()?.to_ascii_lowercase();
     let trusted = host == "image.dmpdmp.com"
-        || (host == "images.bakstotre.com" && parsed.path().starts_with("/assets/images/type/"));
+        || (host == "images.bakstotre.com" && parsed.path().starts_with("/assets/images/type/"))
+        || (host == "raw.githubusercontent.com" && is_github_raw_asset_path(parsed.path()))
+        || host == "avatars.githubusercontent.com"
+        || (host == "github.com" && is_github_avatar_path(parsed.path()));
     trusted.then(|| parsed.to_string())
+}
+
+/// GitHub owner / avatar login: bare ASCII alphanumeric names with interior
+/// hyphens, as GitHub serves them in owner avatars and repository URLs.
+fn valid_github_owner(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Repository asset path served by `raw.githubusercontent.com`:
+/// `<owner>/<repo>/<ref>/<path...>`.
+fn is_github_raw_asset_path(path: &str) -> bool {
+    let segments = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
+    segments.len() >= 4
+        && valid_github_owner(segments[0])
+        && segments[1..].iter().all(|segment| !segment.is_empty())
+}
+
+/// Publisher avatar entry `https://github.com/<owner>.png`.
+pub(crate) fn is_github_avatar_path(path: &str) -> bool {
+    path.strip_prefix('/')
+        .and_then(|name| name.strip_suffix(".png"))
+        .is_some_and(valid_github_owner)
 }
 
 pub(crate) fn join_page_url(base: &str, value: &str, policy: &SecurityPolicy) -> CoreResult<Url> {
@@ -333,11 +488,17 @@ pub(crate) fn same_origin_endpoint(
         .join(raw)
         .map_err(|_| CoreError::parse("蓝奏接口地址无效"))?;
     validate_page_url(endpoint.as_str(), policy)?;
-    if page.scheme() != endpoint.scheme()
-        || page.host_str() != endpoint.host_str()
-        || page.port_or_known_default() != endpoint.port_or_known_default()
-        || !endpoint.path().ends_with(expected_suffix)
-    {
+    let same_origin = page.scheme() == endpoint.scheme()
+        && page.host_str() == endpoint.host_str()
+        && page.port_or_known_default() == endpoint.port_or_known_default();
+    let official_lanzou_route = matches!(policy, SecurityPolicy::Production)
+        && page.scheme() == "https"
+        && endpoint.scheme() == "https"
+        && page.host_str().is_some_and(is_lanzou_host)
+        && endpoint.host_str().is_some_and(is_lanzou_host)
+        && page.port().is_none()
+        && endpoint.port().is_none();
+    if !(same_origin || official_lanzou_route) || !endpoint.path().ends_with(expected_suffix) {
         return Err(CoreError::parse("蓝奏页面返回了非同源接口"));
     }
     Ok(endpoint)
@@ -489,8 +650,16 @@ pub(crate) fn reject_explicit_port_reference(value: &str) -> CoreResult<()> {
     }
 }
 
-fn is_lanzou_host(host: &str) -> bool {
+pub(crate) fn is_lanzou_host(host: &str) -> bool {
     is_legacy_public_host(host)
+        || matches!(
+            host,
+            "ilanzou.com"
+                | "www.ilanzou.com"
+                | "api.ilanzou.com"
+                | "apis.ilanzou.com"
+                | "apix.ilanzou.com"
+        )
 }
 
 fn is_legacy_public_host(host: &str) -> bool {
@@ -509,16 +678,21 @@ fn is_legacy_public_host(host: &str) -> bool {
     }
     matches!(
         labels[labels.len() - 2],
-        "lanzouw"
-            | "lanzoui"
+        "lanzou"
             | "lanzoub"
+            | "lanzoui"
+            | "lanzouj"
+            | "lanzoul"
+            | "lanzoum"
+            | "lanzouo"
+            | "lanzoup"
             | "lanzouq"
+            | "lanzous"
+            | "lanzout"
+            | "lanzouw"
             | "lanzoux"
             | "lanzouy"
-            | "lanzoup"
-            | "lanzout"
-            | "lanzous"
-            | "lanzouj"
+            | "lanzouz"
             | "lanzov"
             | "laozouw"
     )
@@ -628,9 +802,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_official_lanzou_cross_domain_endpoints_and_unsafe_host_rejection() {
+        for (page, endpoint) in [
+            (
+                "https://wwc.lanzouw.com/b0abc",
+                "https://www.lanzoux.com/filemoreajax.php?file=11",
+            ),
+            (
+                "https://www.lanzouq.com/b0abc",
+                "https://wwop.lanzoul.com/filemoreajax.php?file=11",
+            ),
+        ] {
+            assert_eq!(
+                same_origin_endpoint(
+                    page,
+                    endpoint,
+                    "/filemoreajax.php",
+                    &SecurityPolicy::Production
+                )
+                .unwrap()
+                .as_str(),
+                endpoint
+            );
+        }
+        for endpoint in [
+            "https://evil.example/filemoreajax.php?file=1",
+            "http://www.lanzoux.com/filemoreajax.php?file=1",
+            "https://www.lanzoux.com/filemoreajax.php/other",
+            "https://www.lanzoux.com:8443/filemoreajax.php?file=1",
+        ] {
+            assert!(same_origin_endpoint(
+                "https://www.lanzouw.com/b0abc",
+                endpoint,
+                "/filemoreajax.php",
+                &SecurityPolicy::Production,
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
     fn test_same_origin_endpoint_rejects_host_switch() {
         assert!(same_origin_endpoint(
-            "https://www.lanzouw.com/b1",
+            "https://www.lanzoux.com/b1",
             "https://evil.example/filemoreajax.php?file=1",
             "/filemoreajax.php",
             &SecurityPolicy::Production,
@@ -641,7 +855,7 @@ mod tests {
     #[test]
     fn test_virtual_folder_roundtrip_preserves_unicode_metadata() {
         let value = virtual_folder_url(
-            "https://www.lanzouw.com/b1",
+            "https://www.lanzoux.com/b1",
             "42",
             "工具 合集",
             "第一行/第二行",
@@ -852,7 +1066,39 @@ mod tests {
         assert!(safe_asset_url("http://images.bakstotre.com/icon.png").is_none());
         assert!(safe_asset_url("https://other.dmpdmp.com/image/a.png").is_none());
         assert!(safe_asset_url("https://other.bakstotre.com/assets/images/type/a.gif").is_none());
-        assert!(safe_asset_url("https://www.lanzouw.com/icon.png").is_none());
+        assert!(safe_asset_url("https://www.lanzoux.com/icon.png").is_none());
+    }
+
+    #[test]
+    fn test_asset_url_allows_exact_github_market_sources() {
+        for value in [
+            "https://raw.githubusercontent.com/owner/repo/HEAD/assets/icon.webp",
+            "https://avatars.githubusercontent.com/u/1?s=96",
+            "https://github.com/owner.png?size=96",
+        ] {
+            assert!(safe_asset_url(value).is_some(), "{value}");
+        }
+        for value in [
+            "https://github.com/owner/repo",
+            "https://github.com/owner.png/extra",
+            "https://github.com.evil/owner.png",
+            "https://raw.githubusercontent.com.evil/owner/repo/HEAD/a.png",
+            "https://avatars.githubusercontent.com.evil/u/1",
+            "https://raw.githubusercontent.com/owner",
+            "https://raw.githubusercontent.com/owner/repo",
+            "http://raw.githubusercontent.com/owner/repo/HEAD/a.png",
+            "http://github.com/owner.png",
+            "https://user@github.com/owner.png",
+            "https://github.com:443/owner.png",
+            "https://raw.githubusercontent.com:444/owner/repo/HEAD/a.png",
+            "https://github.com/-owner.png",
+            "https://github.com/owner-.png",
+        ] {
+            assert!(safe_asset_url(value).is_none(), "{value}");
+        }
+        assert!(safe_asset_url("https://github.com/owner.png").is_some());
+        assert!(is_github_avatar_path("/owner.png"));
+        assert!(!is_github_avatar_path("/owner/repo.png"));
     }
 
     #[test]
@@ -860,7 +1106,7 @@ mod tests {
         let policy = SecurityPolicy::Production;
         for value in [
             "https://lanzouw.com/b1",
-            "https://www.lanzouw.com/b1",
+            "https://www.lanzoux.com/b1",
             "https://a-b.lanzoui.com/b1",
         ] {
             assert!(validate_page_url(value, &policy).is_ok(), "{value}");
@@ -882,33 +1128,33 @@ mod tests {
     }
 
     #[test]
-    fn test_common_public_operations_canonicalize_legacy_hosts_before_strict_validation() {
+    fn test_common_public_operations_preserve_trusted_origin_and_normalize_share_identity() {
         let policy = SecurityPolicy::Production;
         let cases = [
             (
                 "probe",
                 "http://share.LanZouB.com/path/to/source?ignored=yes#ordinary",
-                "https://www.lanzouw.com/path/to/source",
+                "https://share.lanzoub.com/to/source",
             ),
             (
                 "browse",
                 "https://cdn.laozouw.com/legacy#lanzou-folder=42&title=%E5%B7%A5%E5%85%B7",
-                "https://www.lanzouw.com/legacy#lanzou-folder=42&title=%E5%B7%A5%E5%85%B7",
+                "https://cdn.laozouw.com/legacy#lanzou-folder=42&title=%E5%B7%A5%E5%85%B7",
             ),
             (
                 "resolve",
                 "https://www。lanzouq．com/fullwidth",
-                "https://www.lanzouw.com/fullwidth",
+                "https://www.lanzouq.com/fullwidth",
             ),
             (
                 "describe",
                 "https://mirror.lanzoui.com/i-description?tracking=discarded",
-                "https://www.lanzouw.com/i-description",
+                "https://mirror.lanzoui.com/i-description",
             ),
             (
                 "download",
                 "https://pan.lanzoux.com/i-download#discarded",
-                "https://www.lanzouw.com/i-download",
+                "https://pan.lanzoux.com/i-download",
             ),
         ];
 
@@ -922,15 +1168,40 @@ mod tests {
     }
 
     #[test]
+    fn test_share_path_normalization_is_generic_not_prefix_specific() {
+        let policy = SecurityPolicy::Production;
+        assert_eq!(
+            normalize_public_share_url(
+                "https://www.lanzoux.com/folder-long/b00abc/?tracking=1",
+                &policy,
+            )
+            .unwrap(),
+            "https://www.lanzoux.com/b00abc"
+        );
+        assert_eq!(
+            normalize_public_share_url("https://www.lanzoux.com/s/abcXYZ", &policy).unwrap(),
+            "https://www.lanzoux.com/s/abcXYZ"
+        );
+        assert_eq!(
+            normalize_public_share_url("https://www.lanzoux.com/AbCd/token_01", &policy).unwrap(),
+            "https://www.lanzoux.com/AbCd/token_01"
+        );
+        assert_eq!(
+            normalize_public_share_url("https://www.lanzoux.com/b99/token_01", &policy).unwrap(),
+            "https://www.lanzoux.com/token_01"
+        );
+    }
+
+    #[test]
     fn test_common_public_operation_normalization_rejects_host_lookalikes_and_url_authority() {
         let policy = SecurityPolicy::Production;
         for value in [
             "https://evil-lanzouw.com/source",
             "https://www.lanzouxx.com/source",
             "https://user@www.lanzouw.com/source",
-            "https://www.lanzouw.com:443/source",
+            "https://www.lanzoux.com:443/source",
             "https://xn--evil-9za.lanzouq.com/source",
-            "https://www.lanzouw.com/",
+            "https://www.lanzoux.com/",
             "ftp://www.lanzouw.com/source",
         ] {
             assert!(
@@ -944,8 +1215,8 @@ mod tests {
     fn test_url_scopes_reject_every_explicit_port_including_443() {
         let policy = SecurityPolicy::Production;
         for value in [
-            "https://www.lanzouw.com:443/b1",
-            "https://www.lanzouw.com:444/b1",
+            "https://www.lanzoux.com:443/b1",
+            "https://www.lanzoux.com:444/b1",
         ] {
             assert!(validate_page_url(value, &policy).is_err(), "{value}");
         }
@@ -980,13 +1251,13 @@ mod tests {
         assert!(validate_page_url(value, &SecurityPolicy::Production).is_err());
         assert!(validate_verification_url(value, &SecurityPolicy::Production).is_ok());
         assert!(join_verification_url(
-            "https://www.lanzouw.com/tp/file",
+            "https://www.lanzoux.com/tp/file",
             value,
             &SecurityPolicy::Production,
         )
         .is_ok());
         assert!(join_verification_url(
-            "https://www.lanzouw.com/tp/file",
+            "https://www.lanzoux.com/tp/file",
             "https://slsstm.dmpdmp.com/not-file/token",
             &SecurityPolicy::Production,
         )
@@ -1008,7 +1279,7 @@ mod tests {
         ] {
             assert!(validate_verification_url(value, &policy).is_ok(), "{value}");
             assert!(
-                join_verification_url("https://www.lanzouw.com/tp/file", value, &policy,).is_ok(),
+                join_verification_url("https://www.lanzoux.com/tp/file", value, &policy,).is_ok(),
                 "{value}"
             );
         }

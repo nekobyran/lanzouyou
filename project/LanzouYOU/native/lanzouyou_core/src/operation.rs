@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, MutexGuard,
     },
 };
@@ -25,6 +25,11 @@ pub(crate) enum OperationKind {
     ReplaceFile,
     Download,
     LibrarySearch,
+    LibraryCollect,
+    LibraryIndex,
+    PremiumSave,
+    GithubMarketDiscover,
+    GithubMarketPublish,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -74,6 +79,7 @@ struct OperationEntry {
     kind: OperationKind,
     progress: Mutex<OperationProgress>,
     cancellation_requested: AtomicBool,
+    cancellation_policy: AtomicU8,
     sequence: u64,
 }
 
@@ -114,6 +120,13 @@ impl OperationHandle {
         } else {
             Ok(())
         }
+    }
+
+    pub(crate) fn wait_for_transfer(&self) -> CoreResult<()> {
+        while !self.admits_new_work()? {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        Ok(())
     }
 
     pub(crate) fn is_cancellation_requested(&self) -> bool {
@@ -185,6 +198,28 @@ impl OperationHandle {
     }
 
     pub(crate) fn request_cancel(&self) -> OperationStatus {
+        self.request_cancel_with_preserve(false)
+            .expect("ordinary cancel is valid")
+    }
+
+    pub(crate) fn preserve_partial(&self) -> bool {
+        self.entry.cancellation_policy.load(Ordering::Acquire) == 1
+    }
+
+    fn request_cancel_with_preserve(&self, preserve: bool) -> CoreResult<OperationStatus> {
+        if preserve && self.entry.kind != OperationKind::Download {
+            return Err(CoreError::invalid("仅下载操作可保留未完成分片"));
+        }
+        if preserve {
+            let _ = self.entry.cancellation_policy.compare_exchange(
+                0,
+                1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        } else {
+            self.entry.cancellation_policy.store(2, Ordering::Release);
+        }
         // Publish the cancellation bit before waiting for the state lock so a
         // concurrent finisher cannot report success after cancellation won.
         self.entry
@@ -195,7 +230,7 @@ impl OperationHandle {
             progress.state = OperationState::Cancelling;
             progress.revision = progress.revision.saturating_add(1);
         }
-        self.status_from_progress(&progress)
+        Ok(self.status_from_progress(&progress))
     }
 
     pub(crate) fn finish_success(&self) {
@@ -330,6 +365,7 @@ impl OperationRegistry {
                 revision: 1,
             }),
             cancellation_requested: AtomicBool::new(false),
+            cancellation_policy: AtomicU8::new(0),
             sequence: self.next_sequence.fetch_add(1, Ordering::Relaxed),
         });
         entries.insert(operation_id.to_owned(), entry.clone());
@@ -359,9 +395,13 @@ impl OperationRegistry {
         Ok(handle.resume())
     }
 
-    fn cancel(&self, operation_id: &str) -> CoreResult<OperationStatus> {
-        let handle = self.entry(operation_id)?;
-        Ok(handle.request_cancel())
+    fn cancel_with_preserve(
+        &self,
+        operation_id: &str,
+        preserve: bool,
+    ) -> CoreResult<OperationStatus> {
+        self.entry(operation_id)?
+            .request_cancel_with_preserve(preserve)
     }
 
     fn forget(&self, operation_id: &str) -> CoreResult<Value> {
@@ -394,6 +434,11 @@ pub(crate) fn begin(
         .transpose()
 }
 
+pub(crate) fn cancel_with_preserve(operation_id: &str, preserve: bool) -> CoreResult<Value> {
+    serde_json::to_value(REGISTRY.cancel_with_preserve(operation_id, preserve)?)
+        .map_err(|_| CoreError::new("internal_error", "操作状态序列化失败", false))
+}
+
 pub(crate) fn status(operation_id: &str) -> CoreResult<Value> {
     serde_json::to_value(REGISTRY.status(operation_id)?)
         .map_err(|_| CoreError::new("internal_error", "操作状态序列化失败", false))
@@ -406,11 +451,6 @@ pub(crate) fn pause(operation_id: &str) -> CoreResult<Value> {
 
 pub(crate) fn resume(operation_id: &str) -> CoreResult<Value> {
     serde_json::to_value(REGISTRY.resume(operation_id)?)
-        .map_err(|_| CoreError::new("internal_error", "操作状态序列化失败", false))
-}
-
-pub(crate) fn cancel(operation_id: &str) -> CoreResult<Value> {
-    serde_json::to_value(REGISTRY.cancel(operation_id)?)
         .map_err(|_| CoreError::new("internal_error", "操作状态序列化失败", false))
 }
 
@@ -498,7 +538,7 @@ mod tests {
         let operation = registry
             .begin("download-1", OperationKind::Download)
             .unwrap();
-        let status = registry.cancel("download-1").unwrap();
+        let status = registry.cancel_with_preserve("download-1", false).unwrap();
         assert_eq!(status.state, OperationState::Cancelling);
         assert_eq!(operation.check_cancelled().unwrap_err().code, "cancelled");
         operation.finish_cancelled();
@@ -565,6 +605,30 @@ mod tests {
         assert_eq!(cancelled.state, OperationState::Cancelled);
         operation.finish_failed();
         assert_eq!(operation.status(), cancelled);
+    }
+
+    #[test]
+    fn test_explicit_cancel_overrides_preserve_in_either_order() {
+        let registry = OperationRegistry::new();
+        let first = registry
+            .begin("preserve-first", OperationKind::Download)
+            .unwrap();
+        registry
+            .cancel_with_preserve("preserve-first", true)
+            .unwrap();
+        assert!(first.preserve_partial());
+        registry
+            .cancel_with_preserve("preserve-first", false)
+            .unwrap();
+        assert!(!first.preserve_partial());
+        let second = registry
+            .begin("cancel-first", OperationKind::Download)
+            .unwrap();
+        registry
+            .cancel_with_preserve("cancel-first", false)
+            .unwrap();
+        registry.cancel_with_preserve("cancel-first", true).unwrap();
+        assert!(!second.preserve_partial());
     }
 
     #[test]

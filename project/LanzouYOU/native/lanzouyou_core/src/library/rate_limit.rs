@@ -206,7 +206,7 @@ mod tests {
             )
         });
         std::thread::sleep(Duration::from_millis(30));
-        crate::operation::cancel(operation_id).unwrap();
+        crate::operation::cancel_with_preserve(operation_id, false).unwrap();
         let error = waiter.join().unwrap().unwrap_err();
         assert_eq!(error.code, "cancelled");
         assert!(started.elapsed() < Duration::from_millis(500));

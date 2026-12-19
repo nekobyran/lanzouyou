@@ -49,9 +49,8 @@ struct RuntimeEnvelope {
     schema_version: u32,
     identity: RuntimeIdentity,
     branding: RuntimeBranding,
-    #[serde(default)]
     home: RuntimeHome,
-    sources: Vec<RuntimeSource>,
+    catalog_seed_asset: String,
     features: RuntimeFeatures,
 }
 
@@ -67,17 +66,6 @@ struct RuntimeBranding {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RuntimeSource {
-    source_id: String,
-    title: String,
-    share_url: String,
-    password: String,
-    searchable: bool,
-    recommended: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RuntimeFeatures {
     browse: bool,
     search: bool,
@@ -88,31 +76,12 @@ struct RuntimeFeatures {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RuntimeHome {
-    #[serde(default = "default_true")]
     visible: bool,
-    #[serde(default)]
     splash_image: String,
-    #[serde(default)]
     splash_text: String,
-    #[serde(default)]
     carousel_images: Vec<String>,
-    #[serde(default)]
     announcement_url: String,
-    #[serde(default)]
     web_pages: Vec<RuntimeWebPage>,
-}
-
-impl Default for RuntimeHome {
-    fn default() -> Self {
-        Self {
-            visible: true,
-            splash_image: String::new(),
-            splash_text: String::new(),
-            carousel_images: Vec::new(),
-            announcement_url: String::new(),
-            web_pages: Vec::new(),
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -120,12 +89,7 @@ impl Default for RuntimeHome {
 struct RuntimeWebPage {
     name: String,
     url: String,
-    #[serde(default)]
     icon: String,
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 pub(crate) fn validate_runtime(value: &Value) -> CoreResult<RuntimeIdentity> {
@@ -136,14 +100,14 @@ pub(crate) fn validate_runtime(value: &Value) -> CoreResult<RuntimeIdentity> {
     }
     let envelope: RuntimeEnvelope = serde_json::from_value(value.clone())
         .map_err(|_| CoreError::invalid("运行时配置字段缺失、类型错误或包含未知字段"))?;
-    if envelope.schema_version != 1 {
-        return Err(CoreError::invalid("仅支持运行时配置 schemaVersion 1"));
+    if envelope.schema_version != 2 {
+        return Err(CoreError::invalid("仅支持运行时配置 schemaVersion 2"));
     }
     let RuntimeEnvelope {
         identity,
         branding,
         home,
-        sources,
+        catalog_seed_asset,
         features,
         ..
     } = envelope;
@@ -232,30 +196,8 @@ pub(crate) fn validate_runtime(value: &Value) -> CoreResult<RuntimeIdentity> {
     }
     let _ = home.visible;
 
-    if sources.is_empty() || sources.len() > 4_096 {
-        return Err(CoreError::invalid("软件库来源数量必须为 1-4096 个"));
-    }
-    let source_id = Regex::new(r"^[a-z][a-z0-9_-]{1,63}$").unwrap();
-    let mut source_ids = HashSet::with_capacity(sources.len());
-    for source in sources {
-        if !source_id.is_match(&source.source_id) || !source_ids.insert(source.source_id.clone()) {
-            return Err(CoreError::invalid("软件库来源 ID 无效或重复"));
-        }
-        if source.title.trim().is_empty()
-            || source.title.chars().count() > 80
-            || source.title.chars().any(char::is_control)
-        {
-            return Err(CoreError::invalid("软件库来源标题格式无效"));
-        }
-        if source.password.chars().count() > 64 || source.password.chars().any(char::is_control) {
-            return Err(CoreError::invalid("软件库来源密码格式无效"));
-        }
-        if source.share_url.len() > 2_048 {
-            return Err(CoreError::invalid("软件库来源地址过长"));
-        }
-        super::url::validate_page_url(&source.share_url, &super::url::SecurityPolicy::Production)
-            .map_err(|_| CoreError::invalid("软件库来源不是受信的蓝奏 HTTPS 地址"))?;
-        let _ = (source.searchable, source.recommended);
+    if catalog_seed_asset != "assets/runtime/catalog_seed.json" {
+        return Err(CoreError::invalid("目录种子资源路径不是固定值"));
     }
     let _ = (
         features.browse,
@@ -573,46 +515,6 @@ fn is_windows_device_name(value: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn runtime_with_source_count(count: usize) -> Value {
-        let sources = (0..count)
-            .map(|index| {
-                serde_json::json!({
-                    "sourceId": format!("source-{index}"),
-                    "title": format!("软件库 {index}"),
-                    "shareUrl": "https://www.lanzouw.com/b123",
-                    "password": "",
-                    "searchable": true,
-                    "recommended": index == 0
-                })
-            })
-            .collect::<Vec<_>>();
-        serde_json::json!({
-            "schemaVersion": 1,
-            "identity": {
-                "projectId": "my_library",
-                "displayName": "我的软件库",
-                "applicationId": "cc.nkbr.library",
-                "versionName": "1.2.3",
-                "versionCode": 7,
-                "windowsExeName": "my-library"
-            },
-            "branding": {
-                "seedColor": "#2563EB",
-                "officialUrl": "https://example.com/",
-                "publisher": "发布者",
-                "logoAsset": "assets/runtime/logo.png",
-                "themeMode": "system"
-            },
-            "sources": sources,
-            "features": {
-                "browse": true,
-                "search": true,
-                "download": true,
-                "showDescription": true
-            }
-        })
-    }
-
     #[test]
     fn test_commit_file_never_overwrites_existing_output() {
         let temp = tempfile::tempdir().unwrap();
@@ -659,7 +561,7 @@ mod tests {
     #[test]
     fn test_runtime_identity_contract_is_strict() {
         let valid = serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "identity": {
                 "projectId": "my_library",
                 "displayName": "我的软件库",
@@ -675,14 +577,8 @@ mod tests {
                 "logoAsset": "assets/runtime/logo.png",
                 "themeMode": "system"
             },
-            "sources": [{
-                "sourceId": "source-1",
-                "title": "软件库",
-                "shareUrl": "https://www.lanzouw.com/b123",
-                "password": "",
-                "searchable": true,
-                "recommended": true
-            }],
+            "home": {"visible":true,"splashImage":"","splashText":"","carouselImages":[],"announcementUrl":"","webPages":[]},
+            "catalogSeedAsset": "assets/runtime/catalog_seed.json",
             "features": {
                 "browse": true,
                 "search": true,
@@ -697,21 +593,9 @@ mod tests {
     }
 
     #[test]
-    fn test_runtime_supports_current_606_source_catalog_and_bounded_overlay_ceiling() {
-        assert!(validate_runtime(&runtime_with_source_count(606)).is_ok());
-        assert!(validate_runtime(&runtime_with_source_count(4_096)).is_ok());
-        let error = match validate_runtime(&runtime_with_source_count(4_097)) {
-            Ok(_) => panic!("4097 sources must exceed the bounded overlay ceiling"),
-            Err(error) => error,
-        };
-        assert_eq!(error.code, "invalid_argument");
-        assert_eq!(error.message, "软件库来源数量必须为 1-4096 个");
-    }
-
-    #[test]
     fn test_runtime_rejects_nonstandard_https_port_and_oversized_version_part() {
         let base = serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "identity": {
                 "projectId": "my_library",
                 "displayName": "软件库",
@@ -727,14 +611,8 @@ mod tests {
                 "logoAsset": "assets/runtime/logo.png",
                 "themeMode": "system"
             },
-            "sources": [{
-                "sourceId": "source-1",
-                "title": "库",
-                "shareUrl": "https://www.lanzouw.com/b1",
-                "password": "",
-                "searchable": true,
-                "recommended": true
-            }],
+            "home": {"visible":true,"splashImage":"","splashText":"","carouselImages":[],"announcementUrl":"","webPages":[]},
+            "catalogSeedAsset": "assets/runtime/catalog_seed.json",
             "features": {
                 "browse": true,
                 "search": true,
@@ -752,7 +630,7 @@ mod tests {
     #[test]
     fn test_runtime_rejects_explicit_default_https_ports() {
         let mut value = serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "identity": {
                 "projectId": "my_library",
                 "displayName": "软件库",
@@ -768,14 +646,8 @@ mod tests {
                 "logoAsset": "assets/runtime/logo.png",
                 "themeMode": "system"
             },
-            "sources": [{
-                "sourceId": "source-1",
-                "title": "库",
-                "shareUrl": "https://www.lanzouw.com/b1",
-                "password": "",
-                "searchable": true,
-                "recommended": true
-            }],
+            "home": {"visible":true,"splashImage":"","splashText":"","carouselImages":[],"announcementUrl":"","webPages":[]},
+            "catalogSeedAsset": "assets/runtime/catalog_seed.json",
             "features": {
                 "browse": true,
                 "search": true,
@@ -785,15 +657,40 @@ mod tests {
         });
         assert!(validate_runtime(&value).is_err());
         value["branding"]["officialUrl"] = Value::String("https://example.com/".to_owned());
-        value["sources"][0]["shareUrl"] =
-            Value::String("https://www.lanzouw.com:443/b1".to_owned());
+        value["catalogSeedAsset"] = Value::String("assets/runtime/other.json".to_owned());
+        assert!(validate_runtime(&value).is_err());
+    }
+
+    #[test]
+    fn test_runtime_requires_v2_fixed_seed_and_rejects_old_sources() {
+        let mut value = serde_json::json!({
+            "schemaVersion": 2,
+            "identity": {"projectId":"fixture", "displayName":"Fixture", "applicationId":"cc.nkbr.fixture", "versionName":"1.0.0", "versionCode":1, "windowsExeName":"fixture"},
+            "branding": {"seedColor":"#2563EB", "officialUrl":"", "publisher":"", "logoAsset":"assets/runtime/logo.png", "themeMode":"system"},
+            "home":{"visible":true,"splashImage":"","splashText":"","carouselImages":[],"announcementUrl":"","webPages":[]}, "catalogSeedAsset":"assets/runtime/catalog_seed.json",
+            "features":{"browse":true,"search":true,"download":true,"showDescription":true}
+        });
+        assert!(validate_runtime(&value).is_ok());
+        let mut missing_home = value.clone();
+        missing_home.as_object_mut().unwrap().remove("home");
+        assert!(validate_runtime(&missing_home).is_err());
+        let mut missing_home_field = value.clone();
+        missing_home_field["home"]
+            .as_object_mut()
+            .unwrap()
+            .remove("visible");
+        assert!(validate_runtime(&missing_home_field).is_err());
+        value["schemaVersion"] = 1.into();
+        assert!(validate_runtime(&value).is_err());
+        value["schemaVersion"] = 2.into();
+        value["sources"] = serde_json::json!([]);
         assert!(validate_runtime(&value).is_err());
     }
 
     #[test]
     fn test_runtime_rejects_windows_device_names_for_project_and_exe() {
         let mut value = serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "identity": {
                 "projectId": "con",
                 "displayName": "库",
@@ -803,7 +700,8 @@ mod tests {
                 "windowsExeName": "valid-name"
             },
             "branding": {"seedColor":"#2563EB","officialUrl":"","publisher":"","logoAsset":"assets/runtime/logo.png","themeMode":"system"},
-            "sources": [{"sourceId":"source-1","title":"库","shareUrl":"https://www.lanzouw.com/b1","password":"","searchable":true,"recommended":true}],
+            "home": {"visible":true,"splashImage":"","splashText":"","carouselImages":[],"announcementUrl":"","webPages":[]},
+            "catalogSeedAsset": "assets/runtime/catalog_seed.json",
             "features": {"browse":true,"search":true,"download":true,"showDescription":true}
         });
         assert!(validate_runtime(&value).is_err());

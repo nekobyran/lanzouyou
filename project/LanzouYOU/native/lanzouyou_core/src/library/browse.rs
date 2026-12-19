@@ -22,7 +22,7 @@ use super::{
     network_profile::{self, NetworkScope, UserAgentProfile},
     rate_limit::RateLimiter,
     security::sanitize_access_code_error,
-    session::LibraryTransport,
+    session::{wait_cooperatively, LibraryTransport},
     url::{
         join_page_url, normalize_public_share_url, origin, parse_folder_target, safe_asset_url,
         same_origin_endpoint, validate_page_url, FolderTarget, SecurityPolicy,
@@ -30,15 +30,72 @@ use super::{
 };
 
 const PAGE_SIZE: usize = 50;
-const MAX_RECURSIVE_PAGES: u32 = 100;
 const MAX_LIBRARY_SOURCES: usize = 4_096;
 const MAX_COLLECT_ROOTS: usize = 1_000;
-const MAX_COLLECT_FOLDERS: usize = 10_000;
 const MAX_COLLECT_FILES: usize = 50_000;
 const UNKNOWN_INITIAL_INTERVAL_MS: u64 = 640;
 const UNKNOWN_NEXT_INTERVAL_MS: u64 = 420;
 const MAX_PAGE_INTERVAL_MS: u64 = 4_200;
 const MAX_SOURCE_PROFILES: usize = 512;
+
+/// Progress tracker for directory pagination without a fixed total page cap.
+///
+/// Mirrors the golden Lanzou index walk: a page counts as progress when it is
+/// non-empty and its fingerprint (`size`, first url, last url) has not been seen
+/// before. A repeated fingerprint means the mirror replayed a page while still
+/// advertising `hasMore` leaves traversal incomplete; callers report a retryable
+/// pagination error rather than publishing completion or looping forever.
+#[derive(Default)]
+pub(crate) struct PageProgress {
+    fingerprints: HashSet<String>,
+}
+
+impl PageProgress {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn fingerprint(page_keys: &[String]) -> Option<String> {
+        let first = page_keys.first()?;
+        let last = page_keys.last()?;
+        Some(format!("{}\n{first}\n{last}", page_keys.len()))
+    }
+
+    /// Record one page and return `true` when it made observable progress.
+    pub(crate) fn observe(&mut self, page_keys: &[String]) -> bool {
+        match Self::fingerprint(page_keys) {
+            Some(fingerprint) => self.fingerprints.insert(fingerprint),
+            None => false,
+        }
+    }
+}
+
+/// Golden 1.8 incomplete-pagination message shared by every directory walk.
+///
+/// A listing that still advertises `hasMore` after an empty page or a repeated
+/// page fingerprint is a transient stall, not a normal end of the folder.
+pub(crate) const INCOMPLETE_PAGINATION_MESSAGE: &str = "目录分页停滞：未取得新进展，未完整展开";
+
+/// Retryable error for a directory walk that could not be completed.
+pub(crate) fn incomplete_pagination_error() -> CoreError {
+    CoreError::remote(INCOMPLETE_PAGINATION_MESSAGE, true)
+}
+
+/// Golden 1.8 directory-walk stop decision.
+///
+/// `has_more` is the server's promise that another page exists. An empty page,
+/// or a repeated page fingerprint after the first page, contradicts that
+/// promise: the walk is incomplete rather than cleanly finished. An explicit
+/// caller `maxPages` bound is enforced by the caller's own loop range and is
+/// deliberately not part of this decision.
+pub(crate) fn directory_page_stalled(
+    has_more: bool,
+    empty_page: bool,
+    page: u32,
+    progressed: bool,
+) -> bool {
+    has_more && (empty_page || (page > 1 && !progressed))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectoryAgent {
@@ -272,9 +329,27 @@ fn observe_source_template(key: &str, agent: DirectoryAgent, template: html::Pag
 }
 
 fn source_interval(key: &str, agent: DirectoryAgent, page: u32) -> Duration {
-    Duration::from_millis(with_source_profile(key, |profile| {
-        profile.interval_ms(agent, page)
-    }))
+    let base = with_source_profile(key, |profile| profile.interval_ms(agent, page));
+    // Deterministic per-request jitter keeps independent sources from hitting the
+    // shared egress IP on the same phase, without changing the learned interval
+    // itself or the RateLimiter contract.
+    Duration::from_millis(base.saturating_add(stable_jitter_ms(key, agent, page)))
+}
+
+fn stable_jitter_ms(key: &str, agent: DirectoryAgent, page: u32) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key
+        .as_bytes()
+        .iter()
+        .chain(b"|".iter())
+        .chain(agent.key().as_bytes())
+        .chain(b"|".iter())
+        .chain(page.to_le_bytes().iter())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash % 161
 }
 
 fn source_backoff(key: &str, agent: DirectoryAgent, page: u32) -> Duration {
@@ -376,17 +451,22 @@ fn load_directory_page_with_constraints(
         operation,
         deadline,
     )?;
-    let mut parsed = html::parse_page(&response.html);
+    if html::is_verification_challenge(&response.html) {
+        // Defensive: a challenge shell must never fall through to "no directory
+        // endpoint" and trigger another route swap.
+        network_profile::mark_challenged(&response.url);
+        return Err(html::verification_required_error(&response.url));
+    }
+    let base_url = Url::parse(&response.url).map_err(|_| CoreError::parse("分享页面 URL 无效"))?;
+    let mut parsed = html::parse_page(&response.html, &base_url);
     if parsed.cancelled {
         return Err(share_cancelled_error());
     }
     observe_source_template(profile_key, agent, parsed.template);
     if parsed.listing_endpoint.is_empty() {
-        if let Some(single) = html::parse_single_file_page(&response.html) {
+        if let Some(single) = html::parse_single_file_page(&response.html, &base_url) {
             let item = single_file_item(source, &response.url, single)?;
             parsed.title.clone_from(&item.title);
-            parsed.publisher.clone_from(&item.title);
-            parsed.avatar_url.clone_from(&item.icon_url);
             parsed.description.clone_from(&item.description);
             return Ok(LoadedDirectoryPage {
                 page_url: response.url,
@@ -501,6 +581,7 @@ struct LoadedDirectoryPage {
 }
 
 pub(crate) struct Browser {
+    premium: Option<super::premium_share::PremiumBrowser>,
     source: LibrarySource,
     target: FolderTarget,
     profile_key: String,
@@ -537,14 +618,18 @@ impl Browser {
         }
         let source = normalize_source_for_policy(source, &transport.policy)?;
         validate_source(&source)?;
+        if super::premium_share::is_premium_share(&source.share_url) {
+            return Self::open_premium(source, transport, limiter, operation, deadline);
+        }
         let profile_key = source_profile_key(&source.share_url);
         let routes = network_profile::candidates(&source.share_url, NetworkScope::FileList)?;
+        let enforce_cooldown = matches!(&transport.policy, SecurityPolicy::Production);
         let attempt_source = source.clone();
         let attempt_profile_key = profile_key.clone();
         let attempt_transport = transport.clone();
         let attempt_operation = operation.cloned();
         let (route, (target, agent, winning_transport, loaded)) =
-            network_profile::race_candidates(routes, move |route| {
+            network_profile::race_candidates(routes, enforce_cooldown, move |route| {
                 if let Some(operation) = attempt_operation.as_ref() {
                     operation.check_cancelled()?;
                 }
@@ -584,6 +669,9 @@ impl Browser {
     ) -> CoreResult<Self> {
         let source = normalize_source_for_policy(source, &transport.policy)?;
         validate_source(&source)?;
+        if super::premium_share::is_premium_share(&source.share_url) {
+            return Self::open_premium(source, transport, limiter, None, None);
+        }
         let target = parse_folder_target(&source.share_url);
         let profile_key = source_profile_key(&target.root_url);
         let loaded = load_directory_page(&source, &target, &transport, &profile_key, agent)?;
@@ -599,6 +687,7 @@ impl Browser {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_loaded(
         source: LibrarySource,
         target: FolderTarget,
@@ -610,6 +699,7 @@ impl Browser {
         loaded: LoadedDirectoryPage,
     ) -> Self {
         Self {
+            premium: None,
             source,
             target,
             profile_key,
@@ -626,6 +716,45 @@ impl Browser {
         }
     }
 
+    fn open_premium(
+        source: LibrarySource,
+        transport: LibraryTransport,
+        limiter: Arc<RateLimiter>,
+        operation: Option<&OperationHandle>,
+        deadline: Option<Instant>,
+    ) -> CoreResult<Self> {
+        let premium = super::premium_share::PremiumBrowser::open(
+            source.clone(),
+            transport.clone(),
+            operation,
+            deadline,
+        )?;
+        let metadata = premium.metadata();
+        Ok(Self {
+            premium: Some(premium),
+            target: parse_folder_target(&source.share_url),
+            profile_key: source.share_url.clone(),
+            page_url: source.share_url.clone(),
+            source,
+            agent: DirectoryAgent::Desktop,
+            user_agent: UserAgentProfile::DesktopChrome,
+            transport,
+            limiter,
+            page: ParsedPage {
+                title: metadata.title,
+                publisher: metadata.publisher,
+                avatar_url: metadata.avatar_url,
+                description: metadata.description,
+                save_url: metadata.save_url,
+                ..ParsedPage::default()
+            },
+            listing_endpoint: String::new(),
+            folder_endpoint: String::new(),
+            search_endpoint: String::new(),
+            single_item: None,
+        })
+    }
+
     fn reload_from_route_candidates(
         &mut self,
         scope: NetworkScope,
@@ -635,6 +764,9 @@ impl Browser {
         let current_origin = origin(&self.page_url, &self.transport.policy).unwrap_or_default();
         let mut routes = network_profile::candidates(&self.source.share_url, scope)?;
         routes.retain(|route| route.origin != current_origin || route.agent != self.user_agent);
+        // Retry the same site with another UA before hopping mirrors: a reload is
+        // usually a page-shape issue, and switching sites re-arms the WAF.
+        routes.sort_by_key(|route| route.origin != current_origin);
         if routes.is_empty() {
             return Err(CoreError::remote("没有其他可用的蓝奏线路", true));
         }
@@ -643,8 +775,9 @@ impl Browser {
         let attempt_profile_key = self.profile_key.clone();
         let attempt_transport = self.transport.clone();
         let attempt_operation = operation.cloned();
+        let enforce_cooldown = matches!(&self.transport.policy, SecurityPolicy::Production);
         let (route, (target, agent, winning_transport, loaded)) =
-            network_profile::race_candidates(routes, move |route| {
+            network_profile::race_candidates(routes, enforce_cooldown, move |route| {
                 if let Some(operation) = attempt_operation.as_ref() {
                     operation.check_cancelled()?;
                 }
@@ -669,7 +802,6 @@ impl Browser {
         self.apply_loaded_page(agent, route.agent, loaded);
         Ok(())
     }
-
     pub(crate) fn browse_page(&mut self, requested_page: u32) -> CoreResult<LibraryFolder> {
         self.browse_page_with_constraints(requested_page, None, None)
     }
@@ -680,15 +812,25 @@ impl Browser {
         operation: Option<&OperationHandle>,
         deadline: Option<Instant>,
     ) -> CoreResult<LibraryFolder> {
+        if let Some(premium) = &self.premium {
+            return premium.browse(requested_page, operation, deadline);
+        }
         if let Some(operation) = operation {
             operation.check_cancelled()?;
         }
         let page_number = requested_page.max(1);
-        if page_number > MAX_RECURSIVE_PAGES {
-            return Err(CoreError::invalid("目录分页不能超过 100 页"));
-        }
+        // Golden Lanzou parity: the directory listing walk has no fixed page
+        // ceiling. Callers terminate through hasMore and the page-progress
+        // fingerprint instead of an arbitrary "page <= 100" guard.
         if self.single_item.is_some() {
             return self.browse_page_once_with_constraints(page_number, operation, deadline);
+        }
+        if page_number == 1
+            && self.page.empty_hint
+            && self.page.static_folders.is_empty()
+            && self.folder_endpoint.is_empty()
+        {
+            return Ok(self.metadata_folder());
         }
         let mut empty = None;
         match self.browse_page_once_with_constraints(page_number, operation, deadline) {
@@ -723,6 +865,9 @@ impl Browser {
         operation: Option<&OperationHandle>,
         deadline: Option<Instant>,
     ) -> CoreResult<LibraryFolder> {
+        if let Some(premium) = &self.premium {
+            return premium.browse(page_number, operation, deadline);
+        }
         if let Some(operation) = operation {
             operation.check_cancelled()?;
         }
@@ -827,6 +972,37 @@ impl Browser {
         self.single_item = loaded.single_item;
     }
 
+    pub(crate) fn metadata_folder(&self) -> LibraryFolder {
+        if let Some(premium) = &self.premium {
+            return premium.metadata();
+        }
+        LibraryFolder {
+            source_id: self.source.source_id.clone(),
+            kind: if self.single_item.is_some() {
+                LibrarySourceKind::SingleSoftware
+            } else {
+                LibrarySourceKind::Directory
+            },
+            title: if self.page.title.is_empty() {
+                self.source.title.clone()
+            } else {
+                self.page.title.clone()
+            },
+            publisher: self.page.publisher.clone(),
+            avatar_url: self.page.avatar_url.clone(),
+            description: self.page.description.clone(),
+            save_url: self.page.save_url.clone(),
+            url: self.source.share_url.clone(),
+            folder_id: self.target.folder_id.clone(),
+            page: 1,
+            has_more: false,
+            next_page_ready_at_ms: 0,
+            remote_search: self.searchable(),
+            items: Vec::new(),
+            api_folder_count: 0,
+        }
+    }
+
     pub(crate) fn searchable(&self) -> bool {
         !self.search_endpoint.is_empty() && !self.page.search_sign.is_empty()
     }
@@ -836,6 +1012,9 @@ impl Browser {
         operation: Option<&OperationHandle>,
         deadline: Option<Instant>,
     ) -> CoreResult<bool> {
+        if self.premium.is_some() {
+            return Ok(false);
+        }
         if let Some(operation) = operation {
             operation.check_cancelled()?;
         }
@@ -852,7 +1031,8 @@ impl Browser {
         let attempt_profile_key = self.profile_key.clone();
         let attempt_transport = self.transport.clone();
         let attempt_operation = operation.cloned();
-        let result = network_profile::race_candidates(routes, move |route| {
+        let enforce_cooldown = matches!(&self.transport.policy, SecurityPolicy::Production);
+        let result = network_profile::race_candidates(routes, enforce_cooldown, move |route| {
             if let Some(operation) = attempt_operation.as_ref() {
                 operation.check_cancelled()?;
             }
@@ -1028,10 +1208,6 @@ impl Browser {
         Err(CoreError::remote("目录请求过快，请稍后重试", true))
     }
 
-    pub(crate) fn folder_page(&self, page: u32) -> CoreResult<(Vec<LibraryItem>, usize)> {
-        self.folder_page_with_constraints(page, None, None)
-    }
-
     pub(crate) fn folder_page_with_constraints(
         &self,
         page: u32,
@@ -1150,10 +1326,30 @@ fn probe_inner(
     limiter: Arc<RateLimiter>,
 ) -> CoreResult<LibraryProbeResult> {
     let source = normalize_source_for_policy(source, &policy)?;
+    if super::premium_share::is_premium_share(&source.share_url) {
+        let mut browser = Browser::open(source.clone(), LibraryTransport::build(policy)?, limiter)?;
+        let folder = browser.browse_page(1)?;
+        return Ok(LibraryProbeResult {
+            source: PublicLibrarySource {
+                source_id: source.source_id,
+                title: folder.title.clone(),
+                share_url: source.share_url,
+                searchable: false,
+                kind: folder.kind,
+            },
+            folder,
+        });
+    }
     let mut best: Option<(DirectoryAgent, LibraryFolder, Duration)> = None;
     let mut searchable = false;
     let mut last_error = None;
+    let mut first_agent = true;
     for agent in [DirectoryAgent::Android, DirectoryAgent::Desktop] {
+        if !first_agent {
+            // Back-to-back UA probes from one egress IP are a machine tell.
+            wait_cooperatively(Duration::from_millis(180), None, None)?;
+        }
+        first_agent = false;
         let started = Instant::now();
         let result = (|| {
             let browser = Browser::open_for_agent(
@@ -1209,6 +1405,19 @@ fn probe_inner(
     })
 }
 
+pub(crate) fn metadata(
+    source: LibrarySource,
+    policy: SecurityPolicy,
+    limiter: Arc<RateLimiter>,
+) -> CoreResult<LibraryFolder> {
+    let has_access_code = !source.password.is_empty();
+    let result = (|| {
+        let browser = Browser::open(source, LibraryTransport::build(policy)?, limiter)?;
+        Ok(browser.metadata_folder())
+    })();
+    result.map_err(|error| sanitize_source_error(error, has_access_code))
+}
+
 pub(crate) fn browse(
     source: LibrarySource,
     page: u32,
@@ -1227,8 +1436,19 @@ pub(crate) fn collect(
     policy: SecurityPolicy,
     limiter: Arc<RateLimiter>,
 ) -> CoreResult<LibraryCollectResult> {
+    collect_controlled(roots, sources, policy, limiter, true, None)
+}
+
+pub(crate) fn collect_controlled(
+    roots: Vec<LibraryItem>,
+    sources: Vec<LibrarySource>,
+    policy: SecurityPolicy,
+    limiter: Arc<RateLimiter>,
+    recursive: bool,
+    operation: Option<&OperationHandle>,
+) -> CoreResult<LibraryCollectResult> {
     let has_access_code = sources.iter().any(|source| !source.password.is_empty());
-    collect_inner(roots, sources, policy, limiter)
+    collect_inner(roots, sources, policy, limiter, recursive, operation)
         .map_err(|error| sanitize_source_error(error, has_access_code))
 }
 
@@ -1237,6 +1457,8 @@ fn collect_inner(
     sources: Vec<LibrarySource>,
     policy: SecurityPolicy,
     limiter: Arc<RateLimiter>,
+    recursive: bool,
+    operation: Option<&OperationHandle>,
 ) -> CoreResult<LibraryCollectResult> {
     if roots.len() > MAX_COLLECT_ROOTS {
         return Err(CoreError::invalid("一次最多选择 1000 个项目"));
@@ -1271,10 +1493,10 @@ fn collect_inner(
     }
     let mut scanned = 0usize;
     while let Some(folder) = folders.pop_front() {
-        scanned += 1;
-        if scanned > MAX_COLLECT_FOLDERS {
-            return Err(CoreError::remote("目录数量超过 10000 个，停止展开", false));
+        if let Some(operation) = operation {
+            operation.check_cancelled()?;
         }
+        scanned += 1;
         let base_source = source_map
             .get(&folder.source_id)
             .ok_or_else(|| CoreError::invalid("选中项目缺少对应软件源"))?;
@@ -1286,14 +1508,28 @@ fn collect_inner(
             limiter.clone(),
         )?;
         let mut first_folder_count = 0;
-        for page in 1..=MAX_RECURSIVE_PAGES {
-            let listing = browser.browse_page(page)?;
+        // Golden 1.8 parity: the directory walk has no arbitrary page ceiling.
+        // It ends on `!has_more`, and an empty or repeated page that still
+        // advertises more is an incomplete, retryable error instead.
+        let mut progress = PageProgress::new();
+        let mut page = 1u32;
+        loop {
+            let listing = browser.browse_page_with_constraints(page, operation, None)?;
             if page == 1 {
                 first_folder_count = listing.api_folder_count;
             }
+            let page_keys = listing
+                .items
+                .iter()
+                .map(|item| item.url.clone())
+                .collect::<Vec<_>>();
+            let empty_page = listing.items.is_empty();
+            let has_more = listing.has_more;
             for item in listing.items {
                 if item.is_folder {
-                    enqueue_folder(&mut folders, &mut folder_keys, item);
+                    if recursive {
+                        enqueue_folder(&mut folders, &mut folder_keys, item);
+                    }
                 } else {
                     add_file(&mut files, &mut file_keys, item);
                     if files.len() > MAX_COLLECT_FILES {
@@ -1301,28 +1537,38 @@ fn collect_inner(
                     }
                 }
             }
-            if !listing.has_more {
+            let progressed = progress.observe(&page_keys);
+            if directory_page_stalled(has_more, empty_page, page, progressed) {
+                return Err(incomplete_pagination_error());
+            }
+            if !has_more {
                 break;
             }
-            if page == MAX_RECURSIVE_PAGES {
-                return Err(CoreError::remote("目录文件超过 100 页，未完整展开", false));
-            }
+            page = page.saturating_add(1);
         }
         if first_folder_count >= PAGE_SIZE {
-            for page in 2..=MAX_RECURSIVE_PAGES {
-                let (items, raw_count) = browser.folder_page(page)?;
-                for item in items {
+            let mut folder_progress = PageProgress::new();
+            let mut page = 2u32;
+            loop {
+                let (items, raw_count) =
+                    browser.folder_page_with_constraints(page, operation, None)?;
+                let page_keys = items
+                    .iter()
+                    .map(|item| item.url.clone())
+                    .collect::<Vec<_>>();
+                let empty_page = items.is_empty();
+                for item in items.into_iter().filter(|_| recursive) {
                     enqueue_folder(&mut folders, &mut folder_keys, item);
                 }
-                if raw_count < PAGE_SIZE {
+                let progressed = folder_progress.observe(&page_keys);
+                let has_more = raw_count >= PAGE_SIZE;
+                if directory_page_stalled(has_more, empty_page, page, progressed) {
+                    return Err(incomplete_pagination_error());
+                }
+                if !has_more {
                     break;
                 }
-                if page == MAX_RECURSIVE_PAGES {
-                    return Err(CoreError::remote(
-                        "目录子文件夹超过 100 页，未完整展开",
-                        false,
-                    ));
-                }
+                page = page.saturating_add(1);
             }
         }
     }
@@ -1334,7 +1580,7 @@ fn collect_inner(
 
 pub(crate) fn validate_source(source: &LibrarySource) -> CoreResult<()> {
     static SOURCE_ID: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"^[a-z][a-z0-9_-]{1,63}$").expect("source id regex is valid")
+        regex::Regex::new(r"^[a-z][A-Za-z0-9_-]{1,4095}$").expect("source id regex is valid")
     });
     if !SOURCE_ID.is_match(&source.source_id) {
         return Err(CoreError::invalid("sourceId 格式无效"));
@@ -1399,7 +1645,10 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::TcpListener,
-        sync::Mutex,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        },
         thread,
         time::Duration,
     };
@@ -1528,6 +1777,139 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_page_progress_continues_past_the_legacy_hundred_page_ceiling() {
+        let mut progress = PageProgress::new();
+        for page in 0..250u32 {
+            let keys = vec![format!("item-{page}")];
+            assert!(
+                progress.observe(&keys),
+                "paging must not stop at an arbitrary page ceiling (page {page})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_page_progress_stops_on_an_identical_repeated_page() {
+        let mut progress = PageProgress::new();
+        let keys = vec!["a".to_owned(), "b".to_owned()];
+        assert!(progress.observe(&keys));
+        // The mirror replayed the same page while still advertising has_more.
+        assert!(!progress.observe(&keys));
+    }
+
+    #[test]
+    fn test_page_progress_uses_golden_size_and_edge_fingerprint() {
+        let mut progress = PageProgress::new();
+        assert!(progress.observe(&["a".to_owned(), "b".to_owned(), "c".to_owned()]));
+        // Same size and same edge urls as a page already observed: the golden
+        // fingerprint treats it as a repeated page even if the middle differs.
+        assert!(!progress.observe(&["a".to_owned(), "x".to_owned(), "c".to_owned()]));
+        // A different page size is a new fingerprint and keeps paging alive.
+        assert!(progress.observe(&["d".to_owned()]));
+        // An empty page is never progress.
+        assert!(!progress.observe(&[]));
+    }
+
+    #[test]
+    fn test_directory_page_stall_decision_matches_golden_java_semantics() {
+        // `has_more == false` is always a clean completion, even for an empty or
+        // repeated page: the server no longer promises another page.
+        assert!(!directory_page_stalled(false, true, 1, false));
+        assert!(!directory_page_stalled(false, false, 1, true));
+        assert!(!directory_page_stalled(false, false, 2, false));
+        // An empty page that still advertises more is incomplete on any page.
+        assert!(directory_page_stalled(true, true, 1, false));
+        assert!(directory_page_stalled(true, true, 3, false));
+        // Page 1 with content is progress and keeps the walk alive.
+        assert!(!directory_page_stalled(true, false, 1, true));
+        // A repeated page fingerprint after page 1 contradicts `has_more`.
+        assert!(directory_page_stalled(true, false, 2, false));
+        // A genuinely new page keeps walking.
+        assert!(!directory_page_stalled(true, false, 2, true));
+    }
+
+    #[test]
+    fn test_collect_reports_stalled_directory_page_as_incomplete_retryable_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut connections = Vec::new();
+            while !server_stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let (stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(error) => panic!("mock listener failed: {error}"),
+                };
+                connections.push(thread::spawn(move || {
+                    let mut stream = stream;
+                    let request = read_request(&mut stream);
+                    let first_line = request.lines().next().unwrap_or_default();
+                    if first_line.is_empty() {
+                        return;
+                    }
+                    let body = if first_line.starts_with("GET /source ") {
+                        r#"<title>停滞目录</title><script>url:'/filemoreajax.php?file=9';var t='x';const data={'t':t,'uid':'1'};</script>"#.to_owned()
+                    } else if first_line.starts_with("POST /filemoreajax.php") {
+                        // The hostile mirror replays the identical full page on
+                        // every `pg`, so page 2 advertises `hasMore` but adds
+                        // nothing new.
+                        let items = (0..PAGE_SIZE)
+                            .map(|index| {
+                                format!(r#"{{"id":"file-{index}","name_all":"文件{index}.apk"}}"#)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!(r#"{{"zt":1,"text":[{items}]}}"#)
+                    } else {
+                        panic!("unexpected mock request: {first_line}");
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        if first_line.starts_with("GET ") { "text/html" } else { "application/json" },
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                }));
+            }
+            for connection in connections {
+                connection.join().unwrap();
+            }
+        });
+
+        let root = LibraryItem {
+            source_id: "one".to_owned(),
+            title: "停滞目录".to_owned(),
+            url: format!("{origin}/source"),
+            share_url: format!("{origin}/source"),
+            is_folder: true,
+            ..LibraryItem::default()
+        };
+        let error = collect(
+            vec![root],
+            vec![source(&origin, "")],
+            SecurityPolicy::Test {
+                origin: origin.clone(),
+            },
+            Arc::new(RateLimiter::new(Duration::ZERO)),
+        )
+        .unwrap_err();
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+
+        assert_eq!(error.code, "remote_error");
+        assert_eq!(error.message, INCOMPLETE_PAGINATION_MESSAGE);
+        assert!(error.retriable);
+    }
+
     fn read_request(stream: &mut std::net::TcpStream) -> String {
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -1559,6 +1941,28 @@ mod tests {
             }
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn test_catalog_generated_source_ids_accept_encoded_length_and_case() {
+        let source = LibrarySource {
+            source_id: format!("catalog_{}", "Ab9_Zx".repeat(20)),
+            title: "目录".to_owned(),
+            share_url: "https://example.invalid/folder".to_owned(),
+            password: String::new(),
+        };
+        assert!(validate_source(&source).is_ok());
+        let mut invalid = source;
+        invalid.source_id.push(':');
+        assert!(validate_source(&invalid).is_err());
+        invalid.source_id = format!("a{}", "x".repeat(4095));
+        assert!(validate_source(&invalid).is_ok());
+        invalid.source_id.push('x');
+        assert!(validate_source(&invalid).is_err());
+        invalid.source_id = "item:token".into();
+        assert!(validate_source(&invalid).is_err());
+        invalid.source_id = "https://github.com/owner/repo".into();
+        assert!(validate_source(&invalid).is_err());
     }
 
     #[test]
@@ -1641,7 +2045,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(folder.title, "工具.apk");
-        assert_eq!(folder.publisher, "工具.apk");
+        // A single-file page without a real author must not borrow the software
+        // name as the publisher, and its icon stays the software icon only.
+        assert_eq!(folder.publisher, "");
+        assert_eq!(folder.avatar_url, "");
         assert_eq!(folder.description, "真实简介");
         assert_eq!(
             folder.kind,
@@ -1655,6 +2062,10 @@ mod tests {
         assert_eq!(folder.items[0].size, "3 M");
         assert_eq!(folder.items[0].time, "2026-07-15");
         assert_eq!(folder.items[0].description, "真实简介");
+        assert_eq!(
+            folder.items[0].icon_url,
+            "https://image.dmpdmp.com/image/ico/tool.png"
+        );
         assert!(!folder.items[0].is_folder);
         let json = serde_json::to_string(&folder).unwrap();
         assert!(!json.contains("never-serialize"));
@@ -1663,11 +2074,160 @@ mod tests {
     }
 
     #[test]
+    fn test_browse_single_file_description_resolves_relative_links_after_redirect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                if index == 0 {
+                    assert!(request.starts_with("GET /s/tool "));
+                    stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /redirect/final/tool\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    ).unwrap();
+                } else {
+                    assert!(request.starts_with("GET /redirect/final/tool "));
+                    let body = r#"<title>工具.apk - 蓝奏云</title><div id="filenajax">工具.apk</div><div class="appdes">官方说明<br><a href="../docs/readme?x=1&amp;y=2">帮助</a></div>"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            }
+        });
+        let mut single = source(&origin, "");
+        single.share_url = format!("{origin}/s/tool");
+        let folder = browse(
+            single,
+            1,
+            SecurityPolicy::Test {
+                origin: origin.clone(),
+            },
+            Arc::new(RateLimiter::new(Duration::ZERO)),
+        )
+        .unwrap();
+        let expected = format!("官方说明\n帮助 {origin}/redirect/docs/readme?x=1&y=2");
+        assert_eq!(folder.description, expected);
+        assert_eq!(folder.items.len(), 1);
+        assert_eq!(folder.items[0].description, expected);
+        assert_eq!(
+            folder.items[0].share_url,
+            format!("{origin}/redirect/final/tool")
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn test_browse_directory_description_resolves_relative_links_after_redirect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                if index == 0 {
+                    assert!(request.starts_with("GET /source "));
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: /redirect/deep/folder\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                } else {
+                    let body = if index == 1 {
+                        assert!(request.starts_with("GET /redirect/deep/folder "));
+                        r#"<title>目录 - 蓝奏云</title>
+                        <div class="folder-des">目录简介：工具&amp;配置<br><a href="../docs/readme?x=1&amp;y=2">使用指南</a></div>
+                        <div id="info"><a href="/save">保存</a></div>
+                        <script>url:'/filemoreajax.php?file=9';var t='x';const data={'t':t,'uid':'1'};</script>"#
+                    } else {
+                        assert!(request.starts_with("POST /filemoreajax.php?file=9 "));
+                        r#"{"zt":1,"text":[{"id":"app","name_all":"工具.apk"}]}"#
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        if index == 1 { "text/html" } else { "application/json" },
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            }
+        });
+        let folder = browse(
+            source(&origin, ""),
+            1,
+            SecurityPolicy::Test {
+                origin: origin.clone(),
+            },
+            Arc::new(RateLimiter::new(Duration::ZERO)),
+        )
+        .unwrap();
+        assert_eq!(
+            folder.description,
+            format!("工具&配置\n使用指南 {origin}/redirect/docs/readme?x=1&y=2")
+        );
+        assert_eq!(folder.items.len(), 1);
+        assert_eq!(folder.items[0].title, "工具.apk");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn test_browse_single_file_share_keeps_real_author_and_software_icon_separate() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _request = read_request(&mut stream);
+            let body = r#"<title>软件库优化版.apk - 蓝奏云</title>
+                <link rel="shortcut icon" href="https://images.bakstotre.com/assets/favicon.ico">
+                <div class="user-top"><div class="user-ico"><div class="user-ico-img" style="background:url(https://image.dmpdmp.com/image/userimg/202508/16/4338868-43.jpg?x-oss-process=image/auto-orient,1/resize,m_fill,w_100,h_100/format,png);background-size:100%;"></div></div>
+                <div class="user-name">nekobyran</div></div>
+                <div class="appfile"><div class="appico" style="background:url(https://image.dmpdmp.com/image/ico/2026/02/25/275835558-17.png);background-size:100%;"></div>
+                <div class="appname">软件库优化版.apk</div>
+                <span class="filesize">2.7 M</span><div class="appdes">更新日志</div>
+                <a id="downurl" href="/tp/tool">下载</a></div>"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let mut single = source(&origin, "");
+        single.share_url = format!("{origin}/s/tool");
+
+        let folder = browse(
+            single,
+            1,
+            SecurityPolicy::Test {
+                origin: origin.clone(),
+            },
+            Arc::new(RateLimiter::new(Duration::ZERO)),
+        )
+        .unwrap();
+
+        assert_eq!(folder.title, "软件库优化版.apk");
+        assert_eq!(folder.publisher, "nekobyran");
+        assert_eq!(
+            folder.avatar_url,
+            "https://image.dmpdmp.com/image/userimg/202508/16/4338868-43.jpg?x-oss-process=image/auto-orient,1/resize,m_fill,w_100,h_100/format,png"
+        );
+        assert_eq!(folder.items.len(), 1);
+        assert_eq!(
+            folder.items[0].icon_url,
+            "https://image.dmpdmp.com/image/ico/2026/02/25/275835558-17.png"
+        );
+        assert_ne!(folder.avatar_url, folder.items[0].icon_url);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn test_collect_keeps_files_without_sources_and_rejects_unknown_folder_source() {
         let file = LibraryItem {
             source_id: "one".to_owned(),
             title: "one.apk".to_owned(),
-            url: "https://www.lanzouw.com/a".to_owned(),
+            url: "https://www.lanzoux.com/a".to_owned(),
             ..LibraryItem::default()
         };
         let result = collect(
@@ -1762,13 +2322,13 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_accepts_606_sources_and_rejects_more_than_4096() {
+    fn test_collect_accepts_current_568_sources_and_rejects_more_than_4096() {
         let make_sources = |count: usize| {
             (0..count)
                 .map(|index| LibrarySource {
                     source_id: format!("s{index}"),
                     title: format!("源 {index}"),
-                    share_url: "https://www.lanzouw.com/source".to_owned(),
+                    share_url: "https://www.lanzoux.com/source".to_owned(),
                     password: String::new(),
                 })
                 .collect::<Vec<_>>()
@@ -1776,7 +2336,7 @@ mod tests {
         let policy = SecurityPolicy::Production;
         assert!(collect(
             Vec::new(),
-            make_sources(606),
+            make_sources(568),
             policy.clone(),
             Arc::new(RateLimiter::new(Duration::ZERO)),
         )
@@ -2078,7 +2638,7 @@ mod tests {
     }
 
     #[test]
-    fn test_production_source_normalization_canonicalizes_current_legacy_host_families() {
+    fn test_production_source_normalization_preserves_trusted_origin_and_share_identity() {
         let policy = SecurityPolicy::Production;
         assert_eq!(
             normalize_public_share_url(
@@ -2086,7 +2646,7 @@ mod tests {
                 &policy,
             )
             .unwrap(),
-            "https://www.lanzouw.com/path/to/source"
+            "https://share.lanzoub.com/to/source"
         );
         assert_eq!(
             normalize_public_share_url(
@@ -2094,11 +2654,11 @@ mod tests {
                 &policy,
             )
             .unwrap(),
-            "https://www.lanzouw.com/legacy#lanzou-folder=42&title=%E5%B7%A5%E5%85%B7"
+            "https://cdn.laozouw.com/legacy#lanzou-folder=42&title=%E5%B7%A5%E5%85%B7"
         );
         assert_eq!(
             normalize_public_share_url("https://www。lanzouq．com/fullwidth", &policy).unwrap(),
-            "https://www.lanzouw.com/fullwidth"
+            "https://www.lanzouq.com/fullwidth"
         );
     }
 
@@ -2109,8 +2669,8 @@ mod tests {
             "https://evil-lanzouw.com/source",
             "https://www.lanzouxx.com/source",
             "https://user@www.lanzouw.com/source",
-            "https://www.lanzouw.com:443/source",
-            "https://www.lanzouw.com/",
+            "https://www.lanzoux.com:443/source",
+            "https://www.lanzoux.com/",
             "ftp://www.lanzouw.com/source",
         ] {
             assert!(

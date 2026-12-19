@@ -69,11 +69,29 @@ impl CoreError {
     }
 
     pub fn from_reqwest(error: reqwest::Error) -> Self {
-        if error.is_timeout() {
+        let category = if error.is_timeout() {
+            "timeout"
+        } else if error.is_connect() {
+            "connect"
+        } else if error.is_body() {
+            "body"
+        } else if error.is_decode() {
+            "decode"
+        } else if error.is_request() {
+            "request"
+        } else {
+            "other"
+        };
+        let details = serde_json::json!({
+            "category": category,
+            "httpStatus": error.status().map(|status| status.as_u16()),
+        });
+        let result = if error.is_timeout() {
             Self::new("timeout", "请求超时", true)
         } else {
             Self::new("network_error", "网络请求失败", true)
-        }
+        };
+        result.with_details(details)
     }
 
     pub fn body(&self) -> ErrorBody {

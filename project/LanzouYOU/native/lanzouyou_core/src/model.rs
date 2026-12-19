@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+use crate::fragment::{FragmentMode, FragmentSplitPolicy};
 use crate::library::{
-    AndroidRepackageRequest, CatalogItemRef, CategoryDraft, CompositeDraft, LibraryItem,
-    LibrarySearchOptions, LibrarySource, LinkPreference, SourceDraft, SourceUpdateDraft,
-    WindowsRepackageRequest,
+    AndroidRepackageRequest, BackgroundIndexPath, CatalogCollectionAction, CatalogItemRef,
+    CategoryDraft, CompositeDraft, LibraryItem, LibrarySearchOptions, LibrarySource,
+    LinkPreference, ManualSeedSource, SourceDraft, SourceUpdateDraft, WindowsRepackageRequest,
+    WorkspaceRequest,
 };
 
 fn root_id() -> String {
@@ -26,9 +28,36 @@ fn default_event_batch_limit() -> usize {
     8
 }
 
+fn premium_root_id() -> String {
+    "0".to_owned()
+}
+
+fn default_premium_page_size() -> u32 {
+    60
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum Command {
+    Cloud {
+        provider: crate::cloud_driver::CloudProvider,
+        command: Box<Command>,
+    },
+    Feedback {
+        command: crate::feedback::FeedbackAction,
+    },
+    GithubAccount {
+        command: crate::github_account::GithubAccountAction,
+    },
+    LzpMarket {
+        command: crate::lzpmarket::LzpMarketAction,
+    },
+    LzpMarketProjects {
+        command: crate::lzpmarket_projects::LzpMarketProjectsAction,
+    },
+    LzpMarketCatalog {
+        command: crate::lzpmarket_catalog::CatalogAction,
+    },
     Login {
         account: String,
         password: String,
@@ -78,6 +107,9 @@ pub enum Command {
         is_folder: bool,
     },
     AccountCapabilities,
+    AccountSettings {
+        command: serde_json::Value,
+    },
     SetPassword {
         id: String,
         is_folder: bool,
@@ -101,6 +133,22 @@ pub enum Command {
         #[serde(default)]
         operation_id: Option<String>,
     },
+    UploadFragmented {
+        #[serde(default = "root_id")]
+        folder_id: String,
+        path: String,
+        checkpoint_directory: String,
+        mode: FragmentMode,
+        split: FragmentSplitPolicy,
+        #[serde(default)]
+        operation_id: Option<String>,
+    },
+    FragmentUploadPlan {
+        path: String,
+        mode: FragmentMode,
+        split: FragmentSplitPolicy,
+    },
+    ProviderCapabilities,
     UploadDirectory {
         #[serde(default = "root_id")]
         folder_id: String,
@@ -165,6 +213,8 @@ pub enum Command {
         current_version: String,
         #[serde(default)]
         prefer_mirror: bool,
+        #[serde(default)]
+        channel: crate::update::UpdateChannel,
     },
     RuntimeCapabilities,
     LibraryImportVerificationCookie {
@@ -182,6 +232,8 @@ pub enum Command {
     },
     OperationCancel {
         operation_id: String,
+        #[serde(default)]
+        preserve_partial: bool,
     },
     OperationForget {
         operation_id: String,
@@ -242,6 +294,12 @@ pub enum Command {
         expected_generation: u64,
         update: SourceUpdateDraft,
     },
+    SourceRegistryNodeCategoriesSet {
+        storage_root: String,
+        expected_generation: u64,
+        node_id: String,
+        categories: Vec<String>,
+    },
     SourceRegistryDeleteSources {
         storage_root: String,
         expected_generation: u64,
@@ -283,6 +341,20 @@ pub enum Command {
         expected_generation: u64,
         rules_url: String,
     },
+    CatalogSourceShare {
+        storage_root: String,
+        node_ids: Vec<String>,
+    },
+    SourceSelectionExport {
+        storage_root: String,
+        destination_path: String,
+        #[serde(default)]
+        workspace_source_ids: Vec<String>,
+        #[serde(default)]
+        catalog_node_ids: Vec<String>,
+        #[serde(default)]
+        repository_mode: Option<crate::library::RepositoryExportMode>,
+    },
     SourceRegistryRulesExport {
         storage_root: String,
         expected_generation: u64,
@@ -293,6 +365,29 @@ pub enum Command {
         include_credentials: bool,
         #[serde(default)]
         credential_confirmation: String,
+        #[serde(default)]
+        repository_mode: Option<crate::library::RepositoryExportMode>,
+    },
+    SourceRegistryExportSeed {
+        #[serde(default)]
+        storage_root: Option<String>,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+        #[serde(default)]
+        source_ids: Vec<String>,
+        #[serde(default)]
+        manual_sources: Vec<ManualSeedSource>,
+        #[serde(default)]
+        base_seed_path: Option<String>,
+        destination_path: String,
+    },
+    SourceRegistryRedactSeed {
+        source_path: String,
+        destination_path: String,
+    },
+    SourceRegistryInitializeSeed {
+        storage_root: String,
+        seed_path: String,
     },
     SourceRegistryRestoreBackup {
         storage_root: String,
@@ -309,10 +404,25 @@ pub enum Command {
     LinkTokenize {
         text: String,
     },
+    WebInputResolve {
+        input: String,
+    },
     LinkRoute {
         text: String,
         token_index: usize,
         preference: LinkPreference,
+    },
+    FragmentInspect {
+        text: String,
+    },
+    FragmentResolve {
+        text: String,
+    },
+    FragmentDownload {
+        text: String,
+        destination_directory: String,
+        #[serde(default)]
+        operation_id: Option<String>,
     },
     CatalogSummary {
         storage_root: String,
@@ -323,6 +433,10 @@ pub enum Command {
         parent_id: String,
         #[serde(default = "all_category")]
         category_id: String,
+        /// Multi-select label filter. A node matches when it owns any selected
+        /// label; an empty list matches every node.
+        #[serde(default)]
+        category_ids: Vec<String>,
         #[serde(default)]
         query: String,
         #[serde(default)]
@@ -341,11 +455,20 @@ pub enum Command {
         #[serde(default)]
         refresh: bool,
     },
+    CatalogMetadata {
+        storage_root: String,
+        #[serde(default)]
+        node_id: String,
+        #[serde(default)]
+        item_ref: Option<CatalogItemRef>,
+    },
     CatalogSearch {
         storage_root: String,
         query: String,
         #[serde(default)]
         scope_ids: Vec<String>,
+        #[serde(default)]
+        category_ids: Vec<String>,
         #[serde(default)]
         options: LibrarySearchOptions,
         #[serde(default)]
@@ -357,6 +480,8 @@ pub enum Command {
         query: String,
         #[serde(default)]
         scope_ids: Vec<String>,
+        #[serde(default)]
+        category_ids: Vec<String>,
         #[serde(default)]
         options: LibrarySearchOptions,
     },
@@ -413,18 +538,99 @@ pub enum Command {
         #[serde(default)]
         operation_id: Option<String>,
     },
+    CatalogCollect {
+        storage_root: String,
+        targets: Vec<crate::library::catalog_collect::CatalogCollectTarget>,
+        #[serde(default)]
+        recursive: bool,
+        #[serde(default)]
+        operation_id: Option<String>,
+    },
+    /// Cross-restart favorites/recent collection. The trusted target is
+    /// re-confirmed through `nodeId`/`itemRef`; only a stable record id may be
+    /// used to remove an existing entry.
+    CatalogCollection {
+        storage_root: String,
+        action: CatalogCollectionAction,
+    },
     LibraryProbe {
         source: LibrarySource,
+    },
+    LibraryVerifyConnection {
+        origin: String,
+        ua_preset: String,
+    },
+    LibraryWorkspace {
+        storage_root: String,
+        request: WorkspaceRequest,
+    },
+    LibraryWorkspaceCall {
+        storage_root: String,
+        command: Box<Command>,
+    },
+    IndexConfigure {
+        storage_root: String,
+        enabled: bool,
+        #[serde(default)]
+        paths: Vec<BackgroundIndexPath>,
+        #[serde(default)]
+        categories: Vec<String>,
+        #[serde(default)]
+        recursive: bool,
+    },
+    IndexStatus {
+        storage_root: String,
+    },
+    IndexStart {
+        storage_root: String,
+        operation_id: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        user_requested: bool,
+    },
+    StaticIndexImport {
+        storage_root: String,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        bytes_base64: String,
+        #[serde(default)]
+        name: String,
+    },
+    StaticIndexList {
+        storage_root: String,
+    },
+    StaticIndexSelect {
+        storage_root: String,
+        #[serde(default)]
+        id: String,
+    },
+    StaticIndexDelete {
+        storage_root: String,
+        id: String,
+    },
+    StaticIndexSetEnabled {
+        storage_root: String,
+        enabled: bool,
     },
     LibraryBrowse {
         source_id: String,
         share_url: String,
+        #[serde(default)]
+        scope_ref: String,
         #[serde(default)]
         password: String,
         #[serde(default = "first_page")]
         page: u32,
         #[serde(default)]
         refresh: bool,
+    },
+    LibraryMetadata {
+        source_id: String,
+        share_url: String,
+        #[serde(default)]
+        password: String,
     },
     LibrarySearch {
         query: String,
@@ -433,6 +639,34 @@ pub enum Command {
         options: LibrarySearchOptions,
         #[serde(default)]
         operation_id: Option<String>,
+    },
+    LibrarySearchStart {
+        operation_id: String,
+        query: String,
+        sources: Vec<LibrarySource>,
+        #[serde(default)]
+        options: LibrarySearchOptions,
+    },
+    LibrarySearchRead {
+        operation_id: String,
+        #[serde(default)]
+        after_cursor: Option<String>,
+        #[serde(default)]
+        ack_cursor: Option<String>,
+        #[serde(default = "default_event_batch_limit")]
+        limit: usize,
+    },
+    LibrarySearchPause {
+        operation_id: String,
+    },
+    LibrarySearchResume {
+        operation_id: String,
+    },
+    LibrarySearchCancel {
+        operation_id: String,
+    },
+    LibrarySearchForget {
+        operation_id: String,
     },
     LibraryCollect {
         items: Vec<LibraryItem>,
@@ -464,6 +698,7 @@ pub enum Command {
     },
     LibraryFetchAsset {
         url: String,
+        purpose: crate::library::AssetPurpose,
     },
     LibraryRepackageAndroid {
         #[serde(flatten)]
@@ -473,9 +708,145 @@ pub enum Command {
         #[serde(flatten)]
         request: WindowsRepackageRequest,
     },
+    PremiumLogin {
+        login_name: String,
+        login_pwd: String,
+    },
+    PremiumRestoreSession {
+        token: String,
+        #[serde(default)]
+        uuid: Option<String>,
+    },
+    PremiumSessionInfo,
+    PremiumLogout,
+    PremiumList {
+        #[serde(default = "premium_root_id")]
+        folder_id: String,
+        #[serde(default = "first_page")]
+        page: u32,
+        #[serde(default = "default_premium_page_size")]
+        page_size: u32,
+    },
+    PremiumMkdir {
+        #[serde(default = "premium_root_id")]
+        parent_id: String,
+        name: String,
+        #[serde(default)]
+        description: String,
+    },
+    PremiumRename {
+        id: String,
+        is_folder: bool,
+        name: String,
+    },
+    PremiumMove {
+        id: String,
+        is_folder: bool,
+        #[serde(default = "premium_root_id")]
+        target_id: String,
+    },
+    PremiumCopy {
+        id: String,
+        is_folder: bool,
+        #[serde(default = "premium_root_id")]
+        target_id: String,
+        temp_dir: String,
+    },
+    PremiumDelete {
+        id: String,
+        is_folder: bool,
+    },
+    PremiumRecycleList {
+        #[serde(default = "first_page")]
+        page: u32,
+        #[serde(default = "default_premium_page_size")]
+        page_size: u32,
+    },
+    PremiumRecycleRestore {
+        id: String,
+        is_folder: bool,
+    },
+    PremiumRecyclePurge {
+        id: String,
+        is_folder: bool,
+    },
+    PremiumRecycleEmpty,
+    PremiumShareInfo {
+        id: String,
+        is_folder: bool,
+    },
+    PremiumSetPassword {
+        id: String,
+        is_folder: bool,
+        #[serde(default)]
+        password: String,
+    },
+    PremiumSetDescription {
+        id: String,
+        is_folder: bool,
+        #[serde(default)]
+        description: String,
+    },
+    PremiumDownload {
+        id: String,
+    },
+    PremiumUpload {
+        #[serde(default = "premium_root_id")]
+        folder_id: String,
+        path: String,
+    },
+    PremiumTransfer {
+        auth: String,
+    },
+    PremiumAccountSettings,
+    PremiumAccountSave {
+        plan: crate::premium::save::SavePlan,
+        #[serde(default)]
+        operation_id: Option<String>,
+    },
+    PremiumAccountLogin {
+        account: String,
+        password: String,
+    },
+    PremiumAccountCheck {
+        accounts: Vec<crate::premium::save::SaveAccount>,
+    },
+    PremiumSettings {
+        command: crate::premium::settings::PremiumSettingsAction,
+    },
 }
 
 impl Command {
+    pub(crate) fn is_premium(&self) -> bool {
+        matches!(
+            self,
+            Self::PremiumLogin { .. }
+                | Self::PremiumRestoreSession { .. }
+                | Self::PremiumSessionInfo
+                | Self::PremiumLogout
+                | Self::PremiumList { .. }
+                | Self::PremiumMkdir { .. }
+                | Self::PremiumRename { .. }
+                | Self::PremiumMove { .. }
+                | Self::PremiumCopy { .. }
+                | Self::PremiumDelete { .. }
+                | Self::PremiumRecycleList { .. }
+                | Self::PremiumRecycleRestore { .. }
+                | Self::PremiumRecyclePurge { .. }
+                | Self::PremiumRecycleEmpty
+                | Self::PremiumShareInfo { .. }
+                | Self::PremiumSetPassword { .. }
+                | Self::PremiumSetDescription { .. }
+                | Self::PremiumDownload { .. }
+                | Self::PremiumUpload { .. }
+                | Self::PremiumTransfer { .. }
+                | Self::PremiumAccountSettings
+                | Self::PremiumSettings { .. }
+                | Self::PremiumAccountSave { .. }
+                | Self::PremiumAccountLogin { .. }
+                | Self::PremiumAccountCheck { .. }
+        )
+    }
     pub(crate) fn is_library(&self) -> bool {
         matches!(
             self,
@@ -487,6 +858,7 @@ impl Command {
                 | Self::SourceRegistryBatchImport { .. }
                 | Self::SourceRegistryRetest { .. }
                 | Self::SourceRegistryUpdateSource { .. }
+                | Self::SourceRegistryNodeCategoriesSet { .. }
                 | Self::SourceRegistryDeleteSources { .. }
                 | Self::SourceRegistryCategoryUpsert { .. }
                 | Self::SourceRegistryCategoryDelete { .. }
@@ -495,15 +867,25 @@ impl Command {
                 | Self::SourceRegistryCompositeDelete { .. }
                 | Self::SourceRegistryRulesImport { .. }
                 | Self::SourceRegistryRulesFetchImport { .. }
+                | Self::CatalogSourceShare { .. }
+                | Self::SourceSelectionExport { .. }
                 | Self::SourceRegistryRulesExport { .. }
+                | Self::SourceRegistryExportSeed { .. }
+                | Self::SourceRegistryRedactSeed { .. }
+                | Self::SourceRegistryInitializeSeed { .. }
                 | Self::SourceRegistryRestoreBackup { .. }
                 | Self::SourceRegistryRestoreOfficial { .. }
                 | Self::SourceRegistryReset { .. }
                 | Self::LinkTokenize { .. }
+                | Self::WebInputResolve { .. }
                 | Self::LinkRoute { .. }
+                | Self::FragmentInspect { .. }
+                | Self::FragmentResolve { .. }
+                | Self::FragmentDownload { .. }
                 | Self::CatalogSummary { .. }
                 | Self::CatalogPage { .. }
                 | Self::CatalogBrowse { .. }
+                | Self::CatalogMetadata { .. }
                 | Self::CatalogSearch { .. }
                 | Self::CatalogSearchStart { .. }
                 | Self::CatalogSearchRead { .. }
@@ -515,9 +897,29 @@ impl Command {
                 | Self::CatalogDescribe { .. }
                 | Self::CatalogResolve { .. }
                 | Self::CatalogDownload { .. }
+                | Self::CatalogCollect { .. }
+                | Self::CatalogCollection { .. }
                 | Self::LibraryProbe { .. }
+                | Self::LibraryVerifyConnection { .. }
+                | Self::LibraryWorkspace { .. }
+                | Self::LibraryWorkspaceCall { .. }
+                | Self::IndexConfigure { .. }
+                | Self::IndexStatus { .. }
+                | Self::IndexStart { .. }
+                | Self::StaticIndexImport { .. }
+                | Self::StaticIndexList { .. }
+                | Self::StaticIndexSelect { .. }
+                | Self::StaticIndexDelete { .. }
+                | Self::StaticIndexSetEnabled { .. }
                 | Self::LibraryBrowse { .. }
+                | Self::LibraryMetadata { .. }
                 | Self::LibrarySearch { .. }
+                | Self::LibrarySearchStart { .. }
+                | Self::LibrarySearchRead { .. }
+                | Self::LibrarySearchPause { .. }
+                | Self::LibrarySearchResume { .. }
+                | Self::LibrarySearchCancel { .. }
+                | Self::LibrarySearchForget { .. }
                 | Self::LibraryCollect { .. }
                 | Self::LibraryResolve { .. }
                 | Self::LibraryDownload { .. }
@@ -526,6 +928,72 @@ impl Command {
                 | Self::LibraryFetchAsset { .. }
                 | Self::LibraryRepackageAndroid { .. }
                 | Self::LibraryRepackageWindows { .. }
+                | Self::PremiumAccountSave { .. }
+                | Self::PremiumAccountLogin { .. }
+                | Self::PremiumAccountCheck { .. }
+        )
+    }
+
+    pub(crate) fn is_management_core(&self) -> bool {
+        self.is_shared_core()
+            || self.is_premium()
+            || matches!(
+                self,
+                Self::Cloud { .. }
+                    | Self::Login { .. }
+                    | Self::RestoreSession { .. }
+                    | Self::Logout
+                    | Self::SessionInfo
+                    | Self::List { .. }
+                    | Self::MoveTargets
+                    | Self::Mkdir { .. }
+                    | Self::Rename { .. }
+                    | Self::Move { .. }
+                    | Self::Delete { .. }
+                    | Self::ShareInfo { .. }
+                    | Self::GetDescription { .. }
+                    | Self::AccountCapabilities
+                    | Self::AccountSettings { .. }
+                    | Self::SetPassword { .. }
+                    | Self::SetDescription { .. }
+                    | Self::Upload { .. }
+                    | Self::UploadFragmented { .. }
+                    | Self::FragmentUploadPlan { .. }
+                    | Self::ProviderCapabilities
+                    | Self::UploadDirectory { .. }
+                    | Self::PrepareIcon { .. }
+                    | Self::SetIcon { .. }
+                    | Self::ReplaceFile { .. }
+                    | Self::Download { .. }
+                    | Self::Copy { .. }
+                    | Self::RecycleList
+                    | Self::RecycleRestore { .. }
+                    | Self::RecyclePurge { .. }
+                    | Self::RecycleEmpty
+            )
+    }
+
+    pub(crate) fn is_parser_core(&self) -> bool {
+        self.is_shared_core()
+            || self.is_library()
+            || matches!(self, Self::LibraryImportVerificationCookie { .. })
+    }
+
+    fn is_shared_core(&self) -> bool {
+        matches!(
+            self,
+            Self::AppUpdateCheck { .. }
+                | Self::Feedback { .. }
+                | Self::GithubAccount { .. }
+                | Self::LzpMarket { .. }
+                | Self::LzpMarketProjects { .. }
+                | Self::LzpMarketCatalog { .. }
+                | Self::RuntimeCapabilities
+                | Self::OperationStatus { .. }
+                | Self::OperationPause { .. }
+                | Self::OperationResume { .. }
+                | Self::OperationCancel { .. }
+                | Self::OperationForget { .. }
         )
     }
 }
@@ -612,84 +1080,193 @@ pub struct CopySummary {
 }
 
 #[cfg(test)]
+pub(crate) fn command_schema_samples() -> [&'static str; 110] {
+    [
+        r#"{"op":"lzp_market_projects","command":{"action":"list","storageRoot":"D:/data"}}"#,
+        r#"{"op":"lzp_market_catalog","command":{"action":"settings","storageRoot":"D:/data"}}"#,
+        r#"{"op":"source_registry_node_categories_set","storageRoot":"D:/data","expectedGeneration":0,"nodeId":"local:one","categories":["工具"]}"#,
+        r#"{"op":"lzp_market","command":{"action":"preview","storageRoot":"D:/data","url":"https://github.com/owner/lzpmarket-x"}}"#,
+        r#"{"op":"lzp_market","command":{"action":"readme","storageRoot":"D:/data","url":"https://github.com/owner/lzpmarket-x","force":true}}"#,
+        r#"{"op":"login","account":"a","password":"p"}"#,
+        r#"{"op":"restore_session","cookie":"a=b"}"#,
+        r#"{"op":"logout"}"#,
+        r#"{"op":"session_info"}"#,
+        r#"{"op":"list","folderId":"-1","page":1,"pageSize":50}"#,
+        r#"{"op":"move_targets"}"#,
+        r#"{"op":"mkdir","parentId":"-1","name":"n","description":"d"}"#,
+        r#"{"op":"rename","id":"1","isFolder":false,"name":"n"}"#,
+        r#"{"op":"move","id":"1","isFolder":false,"targetId":"-1"}"#,
+        r#"{"op":"delete","id":"1","isFolder":false}"#,
+        r#"{"op":"share_info","id":"1","isFolder":false}"#,
+        r#"{"op":"get_description","id":"1","isFolder":false}"#,
+        r#"{"op":"account_capabilities"}"#,
+        r#"{"op":"set_password","id":"1","isFolder":false,"password":"12"}"#,
+        r#"{"op":"set_description","id":"1","isFolder":false,"description":"d"}"#,
+        r#"{"op":"upload","folderId":"-1","path":"x","compatWrap":true,"kind":"file","operationId":"upload-1"}"#,
+        r#"{"op":"upload_fragmented","folderId":"-1","path":"x.bin","checkpointDirectory":"D:/app/data","mode":"byte_split","split":{"strategy":"automatic"},"operationId":"upload-fragment-1"}"#,
+        r#"{"op":"fragment_upload_plan","path":"x.bin","mode":"byte_split","split":{"strategy":"parts","partCount":4}}"#,
+        r#"{"op":"cloud","provider":"premium","command":{"op":"provider_capabilities"}}"#,
+        r#"{"op":"upload_directory","folderId":"-1","path":"dir","compatWrap":false,"kind":"file","autoApkIcons":true,"operationId":"upload-dir-1"}"#,
+        r#"{"op":"prepare_icon","sourcePath":"x.apk","outputPath":"x.png"}"#,
+        r#"{"op":"set_icon","fileId":"1","path":"x.png"}"#,
+        r#"{"op":"replace_file","oldFileId":"1","folderId":"-1","path":"new.apk","compatWrap":false,"iconPath":"new.png","operationId":"replace-1"}"#,
+        r#"{"op":"download","id":"1","name":"n","destination":"x","operationId":"download-1"}"#,
+        r#"{"op":"copy","id":"1","isFolder":false,"name":"n","targetId":"-1","tempDir":"x"}"#,
+        r#"{"op":"recycle_list"}"#,
+        r#"{"op":"recycle_restore","id":"1","isFolder":false}"#,
+        r#"{"op":"recycle_purge","id":"1","isFolder":false}"#,
+        r#"{"op":"recycle_empty"}"#,
+        r#"{"op":"app_update_check","currentVersion":"1.0.0","preferMirror":false}"#,
+        r#"{"op":"runtime_capabilities"}"#,
+        r#"{"op":"library_import_verification_cookie","url":"https://www.lanzouw.com/s/demo","cookie":"x5sec=ok"}"#,
+        r#"{"op":"library_verify_connection","origin":"https://www.lanzoux.com","uaPreset":"mobileChrome"}"#,
+        r#"{"op":"operation_pause","operationId":"upload-1"}"#,
+        r#"{"op":"operation_resume","operationId":"upload-1"}"#,
+        r#"{"op":"operation_status","operationId":"upload-1"}"#,
+        r#"{"op":"operation_cancel","operationId":"upload-1"}"#,
+        r#"{"op":"operation_forget","operationId":"upload-1"}"#,
+        r#"{"op":"source_registry_snapshot","storageRoot":"D:\\data"}"#,
+        r#"{"op":"source_registry_page","storageRoot":"D:\\data","cursor":"","limit":100,"query":"tool","categoryId":"all","kind":"official","searchable":true,"childDirectory":false,"builtIn":false}"#,
+        r#"{"op":"source_registry_import_preview","storageRoot":"D:\\data","expectedGeneration":0,"rawText":"https://www.lanzouw.com/b1 code","categoryId":""}"#,
+        r#"{"op":"source_registry_commit_import_preview","storageRoot":"D:\\data","expectedGeneration":0,"previewId":"preview:one"}"#,
+        r#"{"op":"source_registry_batch_import_text","storageRoot":"D:\\data","expectedGeneration":0,"rawText":"https://www.lanzouw.com/b1 code","categoryId":""}"#,
+        r#"{"op":"source_registry_batch_import","storageRoot":"D:\\data","expectedGeneration":0,"sources":[{"title":"Tools","url":"https://www.lanzouw.com/b1","password":"code","searchable":true,"categoryId":""}]}"#,
+        r#"{"op":"source_registry_retest","storageRoot":"D:\\data","expectedGeneration":1,"sourceIds":["https://www.lanzouw.com/b1"]}"#,
+        r#"{"op":"source_registry_update_source","storageRoot":"D:\\data","expectedGeneration":1,"update":{"sourceId":"https://www.lanzouw.com/b1","title":"Tools","searchable":true,"accessCode":"new"}}"#,
+        r#"{"op":"source_registry_delete_sources","storageRoot":"D:\\data","expectedGeneration":1,"sourceIds":["https://www.lanzouw.com/b1"]}"#,
+        r#"{"op":"source_registry_category_upsert","storageRoot":"D:\\data","expectedGeneration":1,"category":{"id":"tools","title":"Tools","sourceIds":[]}}"#,
+        r#"{"op":"source_registry_category_delete","storageRoot":"D:\\data","expectedGeneration":2,"categoryId":"tools"}"#,
+        r#"{"op":"source_registry_category_set_members","storageRoot":"D:\\data","expectedGeneration":2,"categoryId":"tools","sourceIds":[]}"#,
+        r#"{"op":"source_registry_composite_upsert","storageRoot":"D:\\data","expectedGeneration":2,"composite":{"id":"","title":"Bundle","publisher":"Publisher","avatarUrl":"","description":"","members":[{"kind":"file","url":"https://www.lanzouw.com/f1"},{"kind":"file","url":"https://www.lanzouw.com/f2"}]}}"#,
+        r#"{"op":"source_registry_composite_delete","storageRoot":"D:\\data","expectedGeneration":3,"sourceId":"local:bundle"}"#,
+        r#"{"op":"source_registry_rules_import","storageRoot":"D:\\data","expectedGeneration":3,"sourcePath":"D:\\rules.json"}"#,
+        r#"{"op":"source_registry_rules_fetch_import","storageRoot":"D:\\data","expectedGeneration":3,"rulesUrl":"https://rules.example/sources.json"}"#,
+        r#"{"op":"source_registry_rules_export","storageRoot":"D:\\data","expectedGeneration":3,"destinationPath":"D:\\rules.json","sourceIds":[],"includeCredentials":true,"credentialConfirmation":"export-source-access-codes"}"#,
+        r#"{"op":"source_registry_restore_backup","storageRoot":"D:\\data","expectedGeneration":4}"#,
+        r#"{"op":"source_registry_restore_official","storageRoot":"D:\\data","expectedGeneration":4}"#,
+        r#"{"op":"source_registry_reset","storageRoot":"D:\\data","expectedGeneration":4}"#,
+        r#"{"op":"link_tokenize","text":"https://www.lanzouw.com/a"}"#,
+        r#"{"op":"link_route","text":"https://www.lanzouw.com/a","tokenIndex":0,"preference":"parse"}"#,
+        r#"{"op":"fragment_inspect","text":"part:https://www.lanzouw.com/a\npart:https://www.lanzouw.com/b"}"#,
+        r#"{"op":"fragment_resolve","text":"part:https://www.lanzouw.com/a\npart:https://www.lanzouw.com/b"}"#,
+        r#"{"op":"fragment_download","text":"part:https://www.lanzouw.com/a\npart:https://www.lanzouw.com/b","destinationDirectory":"downloads","operationId":"fragment-download-1"}"#,
+        r#"{"op":"catalog_summary","storageRoot":"D:\\data"}"#,
+        r#"{"op":"catalog_page","storageRoot":"D:\\data","parentId":"","categoryId":"all","query":"工具","cursor":"","limit":100}"#,
+        r#"{"op":"catalog_browse","storageRoot":"D:\\data","nodeId":"remote:one","page":1,"refresh":true}"#,
+        r#"{"op":"catalog_metadata","storageRoot":"D:\\data","nodeId":"remote:one"}"#,
+        r#"{"op":"catalog_search","storageRoot":"D:\\data","query":"工具","scopeIds":["local:one"],"options":{},"operationId":"catalog-search-1"}"#,
+        r#"{"op":"catalog_search_start","storageRoot":"D:\\data","operationId":"catalog-stream-1","query":"工具","scopeIds":[],"options":{}}"#,
+        r#"{"op":"catalog_search_read","operationId":"catalog-stream-1","limit":8}"#,
+        r#"{"op":"catalog_search_pause","operationId":"catalog-stream-1"}"#,
+        r#"{"op":"catalog_search_resume","operationId":"catalog-stream-1"}"#,
+        r#"{"op":"catalog_search_cancel","operationId":"catalog-stream-1"}"#,
+        r#"{"op":"catalog_search_forget","operationId":"catalog-stream-1"}"#,
+        r#"{"op":"catalog_browse_link","storageRoot":"D:\\data","routeHandle":"route:one","page":1,"refresh":false}"#,
+        r#"{"op":"catalog_describe","storageRoot":"D:\\data","itemRef":{"sourceId":"opaque","title":"工具.apk","url":"https://www.lanzouw.com/a","shareUrl":"https://www.lanzouw.com/a","folderId":"","isFolder":false}}"#,
+        r#"{"op":"catalog_resolve","storageRoot":"D:\\data","nodeId":"file:one"}"#,
+        r#"{"op":"catalog_download","storageRoot":"D:\\data","nodeId":"file:one","destinationDirectory":"downloads","operationId":"catalog-download-1"}"#,
+        r#"{"op":"catalog_collection","storageRoot":"D:\\data","action":{"action":"favorite","nodeId":"file:one","selected":true}}"#,
+        r#"{"op":"library_workspace","storageRoot":"D:/app","request":{"action":"initialize","sources":[],"preferences":{}}}"#,
+        r#"{"op":"library_workspace_call","storageRoot":"D:/app","command":{"op":"library_resolve","sourceId":"custom_1","shareUrl":"https://www.lanzoux.com/i1"}}"#,
+        r#"{"op":"library_probe","source":{"sourceId":"s1","title":"库","shareUrl":"https://www.lanzouw.com/b1","password":"p"}}"#,
+        r#"{"op":"library_browse","sourceId":"s1","shareUrl":"https://www.lanzouw.com/b1","password":"p","page":1,"refresh":true}"#,
+        r#"{"op":"library_metadata","sourceId":"s1","shareUrl":"https://www.lanzouw.com/b1","password":"p"}"#,
+        r#"{"op":"library_search","query":"工具","sources":[{"sourceId":"s1","title":"库","shareUrl":"https://www.lanzouw.com/b1","password":"p"}],"options":{"untilLastPage":true,"maxPages":3},"operationId":"search-1"}"#,
+        r#"{"op":"library_search_start","operationId":"generated-search-1","query":"tool","sources":[{"sourceId":"s1","title":"Library","shareUrl":"https://www.lanzouw.com/b1"}],"options":{}}"#,
+        r#"{"op":"library_search_read","operationId":"generated-search-1"}"#,
+        r#"{"op":"library_search_pause","operationId":"generated-search-1"}"#,
+        r#"{"op":"library_search_resume","operationId":"generated-search-1"}"#,
+        r#"{"op":"library_search_cancel","operationId":"generated-search-1"}"#,
+        r#"{"op":"library_search_forget","operationId":"generated-search-1"}"#,
+        r#"{"op":"library_collect","items":[{"sourceId":"s1","title":"工具.apk","url":"https://www.lanzouw.com/a","isFolder":false}],"sources":[{"sourceId":"s1","title":"库","shareUrl":"https://www.lanzouw.com/b1","password":"p"}]}"#,
+        r#"{"op":"library_resolve","sourceId":"s1","shareUrl":"https://www.lanzouw.com/a","password":"p"}"#,
+        r#"{"op":"library_download","sourceId":"s1","shareUrl":"https://www.lanzouw.com/a","password":"p","destinationDirectory":"downloads","operationId":"library-download-1"}"#,
+        r#"{"op":"library_describe","sourceId":"s1","shareUrl":"https://www.lanzouw.com/a","password":"p"}"#,
+        r#"{"op":"library_read_document","shareUrl":"https://docs.example/readme.txt"}"#,
+        r#"{"op":"library_fetch_asset","url":"https://image.dmpdmp.com/image/icon.png","purpose":"icon"}"#,
+        r#"{"op":"library_repackage_android","templatePath":"shell.apk","outputPath":"out.apk","seedPath":"seed.json","runtimeConfig":{"schemaVersion":2,"identity":{"displayName":"库","applicationId":"cc.nkbr.library","versionName":"1.0.0","versionCode":1,"windowsExeName":"my-library"}},"iconPath":"icon.png","signingIdentityPath":"private/identity.bin"}"#,
+        r#"{"op":"library_repackage_windows","templatePath":"shell.zip","outputPath":"out.zip","seedPath":"seed.json","runtimeConfig":{"schemaVersion":2,"identity":{"displayName":"库","applicationId":"cc.nkbr.library","versionName":"1.0.0","versionCode":1,"windowsExeName":"my-library"}},"iconPath":"icon.png"}"#,
+        r#"{"op":"premium_account_save","plan":{"requests":[{"key":"s1","title":"share","url":"https://www.ilanzou.com/s/alpha","password":""}],"accounts":[{"account":"first@example","token":"synthetic-token","uuid":"synthetic-device"}],"completed":[],"parallelism":1},"operationId":"premium-save-1"}"#,
+        r#"{"op":"static_index_import","storageRoot":"D:/data","path":"D:/index.json","name":"fixture"}"#,
+        r#"{"op":"static_index_list","storageRoot":"D:/data"}"#,
+        r#"{"op":"static_index_select","storageRoot":"D:/data","id":"si-1"}"#,
+        r#"{"op":"static_index_delete","storageRoot":"D:/data","id":"si-1"}"#,
+        r#"{"op":"static_index_set_enabled","storageRoot":"D:/data","enabled":true}"#,
+    ]
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn test_generated_library_incremental_search_contract() {
+        let start = serde_json::from_str::<super::Command>(
+            r#"{"op":"library_search_start","operationId":"generated-search","query":"tool","sources":[{"sourceId":"mine","title":"My library","shareUrl":"https://www.lanzoux.com/bmine"}]}"#,
+        ).unwrap();
+        assert!(matches!(start, super::Command::LibrarySearchStart { .. }));
+        for op in [
+            "library_search_read",
+            "library_search_pause",
+            "library_search_resume",
+            "library_search_cancel",
+            "library_search_forget",
+        ] {
+            let command = serde_json::from_value::<super::Command>(
+                serde_json::json!({"op":op,"operationId":"generated-search"}),
+            )
+            .unwrap();
+            assert!(command.is_parser_core());
+        }
+    }
     use super::*;
 
     #[test]
     fn test_command_schema_accepts_every_operation() {
-        let commands = [
-            r#"{"op":"login","account":"a","password":"p"}"#,
-            r#"{"op":"restore_session","cookie":"a=b"}"#,
-            r#"{"op":"logout"}"#,
-            r#"{"op":"session_info"}"#,
-            r#"{"op":"list","folderId":"-1","page":1,"pageSize":50}"#,
-            r#"{"op":"move_targets"}"#,
-            r#"{"op":"mkdir","parentId":"-1","name":"n","description":"d"}"#,
-            r#"{"op":"rename","id":"1","isFolder":false,"name":"n"}"#,
-            r#"{"op":"move","id":"1","isFolder":false,"targetId":"-1"}"#,
-            r#"{"op":"delete","id":"1","isFolder":false}"#,
-            r#"{"op":"share_info","id":"1","isFolder":false}"#,
-            r#"{"op":"get_description","id":"1","isFolder":false}"#,
-            r#"{"op":"account_capabilities"}"#,
-            r#"{"op":"set_password","id":"1","isFolder":false,"password":"12"}"#,
-            r#"{"op":"set_description","id":"1","isFolder":false,"description":"d"}"#,
-            r#"{"op":"upload","folderId":"-1","path":"x","compatWrap":true,"kind":"file","operationId":"upload-1"}"#,
-            r#"{"op":"prepare_icon","sourcePath":"x.apk","outputPath":"x.png"}"#,
-            r#"{"op":"set_icon","fileId":"1","path":"x.png"}"#,
-            r#"{"op":"replace_file","oldFileId":"1","folderId":"-1","path":"new.apk","compatWrap":false,"iconPath":"new.png","operationId":"replace-1"}"#,
-            r#"{"op":"download","id":"1","name":"n","destination":"x","operationId":"download-1"}"#,
-            r#"{"op":"copy","id":"1","isFolder":false,"name":"n","targetId":"-1","tempDir":"x"}"#,
-            r#"{"op":"recycle_list"}"#,
-            r#"{"op":"recycle_restore","id":"1","isFolder":false}"#,
-            r#"{"op":"recycle_purge","id":"1","isFolder":false}"#,
-            r#"{"op":"recycle_empty"}"#,
-            r#"{"op":"operation_status","operationId":"upload-1"}"#,
-            r#"{"op":"operation_cancel","operationId":"upload-1"}"#,
-            r#"{"op":"operation_forget","operationId":"upload-1"}"#,
-            r#"{"op":"source_registry_snapshot","storageRoot":"D:\\data"}"#,
-            r#"{"op":"source_registry_page","storageRoot":"D:\\data","cursor":"","limit":100,"query":"tool","categoryId":"all","kind":"official","searchable":true,"childDirectory":false,"builtIn":false}"#,
-            r#"{"op":"source_registry_import_preview","storageRoot":"D:\\data","expectedGeneration":0,"rawText":"https://www.lanzouw.com/b1 code","categoryId":""}"#,
-            r#"{"op":"source_registry_commit_import_preview","storageRoot":"D:\\data","expectedGeneration":0,"previewId":"preview:one"}"#,
-            r#"{"op":"source_registry_batch_import_text","storageRoot":"D:\\data","expectedGeneration":0,"rawText":"https://www.lanzouw.com/b1 code","categoryId":""}"#,
-            r#"{"op":"source_registry_batch_import","storageRoot":"D:\\data","expectedGeneration":0,"sources":[{"title":"Tools","url":"https://www.lanzouw.com/b1","password":"code","searchable":true,"categoryId":""}]}"#,
-            r#"{"op":"source_registry_retest","storageRoot":"D:\\data","expectedGeneration":1,"sourceIds":["https://www.lanzouw.com/b1"]}"#,
-            r#"{"op":"source_registry_update_source","storageRoot":"D:\\data","expectedGeneration":1,"update":{"sourceId":"https://www.lanzouw.com/b1","title":"Tools","searchable":true,"accessCode":"new"}}"#,
-            r#"{"op":"source_registry_delete_sources","storageRoot":"D:\\data","expectedGeneration":1,"sourceIds":["https://www.lanzouw.com/b1"]}"#,
-            r#"{"op":"source_registry_category_upsert","storageRoot":"D:\\data","expectedGeneration":1,"category":{"id":"tools","title":"Tools","sourceIds":[]}}"#,
-            r#"{"op":"source_registry_category_delete","storageRoot":"D:\\data","expectedGeneration":2,"categoryId":"tools"}"#,
-            r#"{"op":"source_registry_category_set_members","storageRoot":"D:\\data","expectedGeneration":2,"categoryId":"tools","sourceIds":[]}"#,
-            r#"{"op":"source_registry_composite_upsert","storageRoot":"D:\\data","expectedGeneration":2,"composite":{"id":"","title":"Bundle","publisher":"Publisher","avatarUrl":"","description":"","members":[{"kind":"file","url":"https://www.lanzouw.com/f1"},{"kind":"file","url":"https://www.lanzouw.com/f2"}]}}"#,
-            r#"{"op":"source_registry_composite_delete","storageRoot":"D:\\data","expectedGeneration":3,"sourceId":"local:bundle"}"#,
-            r#"{"op":"source_registry_rules_import","storageRoot":"D:\\data","expectedGeneration":3,"sourcePath":"D:\\rules.json"}"#,
-            r#"{"op":"source_registry_rules_fetch_import","storageRoot":"D:\\data","expectedGeneration":3,"rulesUrl":"https://rules.example/sources.json"}"#,
-            r#"{"op":"source_registry_rules_export","storageRoot":"D:\\data","expectedGeneration":3,"destinationPath":"D:\\rules.json","sourceIds":[],"includeCredentials":true,"credentialConfirmation":"export-source-access-codes"}"#,
-            r#"{"op":"source_registry_restore_backup","storageRoot":"D:\\data","expectedGeneration":4}"#,
-            r#"{"op":"source_registry_restore_official","storageRoot":"D:\\data","expectedGeneration":4}"#,
-            r#"{"op":"source_registry_reset","storageRoot":"D:\\data","expectedGeneration":4}"#,
-            r#"{"op":"catalog_summary","storageRoot":"D:\\data"}"#,
-            r#"{"op":"catalog_page","storageRoot":"D:\\data","parentId":"","categoryId":"all","query":"工具","cursor":"","limit":100}"#,
-            r#"{"op":"catalog_browse","storageRoot":"D:\\data","nodeId":"remote:one","page":1,"refresh":true}"#,
-            r#"{"op":"catalog_search","storageRoot":"D:\\data","query":"工具","scopeIds":["local:one"],"options":{},"operationId":"catalog-search-1"}"#,
-            r#"{"op":"catalog_describe","storageRoot":"D:\\data","itemRef":{"sourceId":"opaque","title":"工具.apk","url":"https://www.lanzouw.com/a","shareUrl":"https://www.lanzouw.com/a","folderId":"","isFolder":false}}"#,
-            r#"{"op":"catalog_resolve","storageRoot":"D:\\data","nodeId":"file:one"}"#,
-            r#"{"op":"catalog_download","storageRoot":"D:\\data","nodeId":"file:one","destinationDirectory":"downloads","operationId":"catalog-download-1"}"#,
-            r#"{"op":"library_probe","source":{"sourceId":"s1","title":"库","shareUrl":"https://www.lanzouw.com/b1","password":"p"}}"#,
-            r#"{"op":"library_browse","sourceId":"s1","shareUrl":"https://www.lanzouw.com/b1","password":"p","page":1,"refresh":true}"#,
-            r#"{"op":"library_search","query":"工具","sources":[{"sourceId":"s1","title":"库","shareUrl":"https://www.lanzouw.com/b1","password":"p"}],"options":{"untilLastPage":true,"maxPages":3},"operationId":"search-1"}"#,
-            r#"{"op":"library_collect","items":[{"sourceId":"s1","title":"工具.apk","url":"https://www.lanzouw.com/a","isFolder":false}],"sources":[{"sourceId":"s1","title":"库","shareUrl":"https://www.lanzouw.com/b1","password":"p"}]}"#,
-            r#"{"op":"library_resolve","sourceId":"s1","shareUrl":"https://www.lanzouw.com/a","password":"p"}"#,
-            r#"{"op":"library_download","sourceId":"s1","shareUrl":"https://www.lanzouw.com/a","password":"p","destinationDirectory":"downloads","operationId":"library-download-1"}"#,
-            r#"{"op":"library_describe","sourceId":"s1","shareUrl":"https://www.lanzouw.com/a","password":"p"}"#,
-            r#"{"op":"library_read_document","shareUrl":"https://docs.example/readme.txt"}"#,
-            r#"{"op":"library_fetch_asset","url":"https://image.dmpdmp.com/image/icon.png"}"#,
-            r#"{"op":"library_repackage_android","templatePath":"shell.apk","outputPath":"out.apk","runtimeConfig":{"schemaVersion":1,"identity":{"displayName":"库","applicationId":"cc.nkbr.library","versionName":"1.0.0","versionCode":1,"windowsExeName":"my-library"}},"iconPath":"icon.png","signingIdentityPath":"private/identity.bin"}"#,
-            r#"{"op":"library_repackage_windows","templatePath":"shell.zip","outputPath":"out.zip","runtimeConfig":{"schemaVersion":1,"identity":{"displayName":"库","applicationId":"cc.nkbr.library","versionName":"1.0.0","versionCode":1,"windowsExeName":"my-library"}},"iconPath":"icon.png"}"#,
-        ];
-        for command in commands {
+        let mut operations = std::collections::HashSet::new();
+        let mut commands = std::collections::HashSet::new();
+        for command in command_schema_samples() {
+            let value: serde_json::Value = serde_json::from_str(command).unwrap();
+            let operation = value["op"].as_str().unwrap();
+            let action = value["command"]["action"].as_str().map(str::to_owned);
+            operations.insert(operation.to_owned());
+            assert!(
+                commands.insert((operation.to_owned(), action)),
+                "duplicate command fixture: {command}"
+            );
             assert!(
                 serde_json::from_str::<Command>(command).is_ok(),
                 "schema rejected: {command}"
             );
+        }
+        // 110 samples cover 109 distinct ops: `lzp_market` now has both the
+        // `preview` and `readme` samples.
+        assert_eq!(operations.len(), 109);
+        assert_eq!(commands.len(), 110);
+    }
+
+    #[test]
+    fn test_legacy_market_operation_is_rejected() {
+        let request = r#"{"op":"market","command":{"action":"session","token":null}}"#;
+        assert!(serde_json::from_str::<Command>(request).is_err());
+    }
+
+    #[test]
+    fn test_catalog_collection_actions_are_parser_core() {
+        for action in [
+            r#"{"action":"snapshot"}"#,
+            r#"{"action":"favorite","nodeId":"file:one","selected":true}"#,
+            r#"{"action":"download","nodeId":"file:one"}"#,
+            r#"{"action":"resolve_record","recordId":"dl:one"}"#,
+            r#"{"action":"share","nodeId":"file:one"}"#,
+            r#"{"action":"premium_target","nodeId":"file:one"}"#,
+            r#"{"action":"clear_recent"}"#,
+            r#"{"action":"remove_recent","recordId":"rec:one"}"#,
+        ] {
+            let request = format!(
+                r#"{{"op":"catalog_collection","storageRoot":"D:\\data","action":{action}}}"#
+            );
+            let command = serde_json::from_str::<Command>(&request)
+                .unwrap_or_else(|error| panic!("schema rejected: {request}: {error}"));
+            assert!(command.is_parser_core(), "not parser core: {request}");
         }
     }
 

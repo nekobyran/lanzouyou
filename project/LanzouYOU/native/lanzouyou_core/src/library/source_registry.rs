@@ -23,7 +23,7 @@ use serde_json::json;
 use crate::error::{CoreError, CoreResult};
 
 use super::{
-    catalog::{builtin_catalog, Catalog, CatalogNodeKind},
+    catalog::{builtin_catalog, Catalog, CatalogNode, CatalogNodeKind},
     link_router::{tokenize_links, LinkKind},
     model::LibrarySource,
     url::{
@@ -34,13 +34,54 @@ use super::{
 #[path = "source_registry_catalog.rs"]
 mod catalog_overlay;
 
+#[path = "source_registry_search.rs"]
+mod source_search;
+
+#[path = "source_registry_index.rs"]
+mod source_index;
+
+#[path = "source_registry_selection.rs"]
+mod selection;
+pub(crate) use selection::serialize_selected_rules;
+
+#[path = "source_registry_baseline.rs"]
+mod baseline_categories;
+
+#[path = "source_registry_repository.rs"]
+mod repository;
+
+#[path = "source_registry_categories.rs"]
+mod categories;
+
+#[path = "source_registry_validation.rs"]
+mod validation;
+
+#[path = "source_registry_seed.rs"]
+mod seed;
+
+pub(crate) use seed::{
+    export_seed, initialize_seed, redact_seed, validate_catalog_seed_file, ManualSeedSource,
+};
+
+pub(crate) use validation::validate_market_source_bytes;
+use validation::validate_stored_source;
+
+pub(crate) use baseline_categories::StoredBaselineCategory;
+pub(crate) use categories::{matches as categories_match, merge_manual, normalize_categories};
+pub(crate) use repository::{register_market_repository, RepositoryExportMode};
+
 const SCHEMA_VERSION: u32 = 1;
 const RULE_VERSION: u32 = 2;
 const OVERLAY_FILE: &str = "source-registry-v1.json";
 const OVERLAY_BACKUP_FILE: &str = "source-registry-v1.json.bak";
-const MAX_OVERLAY_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_RULE_BYTES: u64 = 512 * 1024;
+// The published v2 source document tops out at 8 MiB of UTF-8 plaintext. The
+// persisted overlay is a JSON re-serialization of the same nodes with every
+// optional field materialized, so it needs the same 8 MiB ceiling plus room for
+// the overlay-only bookkeeping (categories, retests, hidden nodes).
+const MAX_RULE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_OVERLAY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_USER_SOURCES: usize = 4_096;
+const MAX_NODE_CATEGORY_OVERRIDES: usize = 200_000;
 const MAX_CATEGORIES: usize = 256;
 const MAX_PAGE_LIMIT: usize = 200;
 const MAX_IMPORT_TEXT_BYTES: usize = 256 * 1024;
@@ -56,6 +97,15 @@ pub(crate) struct OverlayDocument {
     pub(crate) categories: Vec<StoredCategory>,
     pub(crate) hidden_baseline_ids: Vec<String>,
     pub(crate) retests: Vec<StoredRetest>,
+    /// Category carriage for catalog nodes that already exist in the packaged
+    /// asset. Those nodes are never rewritten and never duplicated at the top
+    /// level, so an import that classifies one persists the labels here.
+    #[serde(default)]
+    pub(crate) baseline_categories: Vec<StoredBaselineCategory>,
+    #[serde(default)]
+    pub(crate) published_scope: bool,
+    #[serde(default)]
+    pub(crate) recommended_root_ids: Vec<String>,
 }
 
 impl OverlayDocument {
@@ -67,6 +117,9 @@ impl OverlayDocument {
             categories: Vec::new(),
             hidden_baseline_ids: Vec::new(),
             retests: Vec::new(),
+            baseline_categories: Vec::new(),
+            published_scope: false,
+            recommended_root_ids: Vec::new(),
         }
     }
 }
@@ -77,23 +130,48 @@ pub(crate) struct StoredSource {
     pub(crate) v: u32,
     pub(crate) id: String,
     pub(crate) kind: u8,
+    #[serde(default)]
     pub(crate) title: String,
+    #[serde(default)]
     pub(crate) url: String,
+    #[serde(default)]
     pub(crate) password: String,
+    #[serde(default)]
     pub(crate) searchable: bool,
+    #[serde(default)]
     pub(crate) error: String,
+    #[serde(default)]
     pub(crate) publisher: String,
+    #[serde(default)]
     pub(crate) avatar: String,
+    // Repository icon is a separate field from the publisher avatar. A `kind: 4`
+    // container keeps its own icon and never reuses the avatar slot for it.
+    #[serde(default)]
+    pub(crate) icon: String,
+    #[serde(default, rename = "repositoryVersion")]
+    pub(crate) repository_version: String,
+    #[serde(default, rename = "repositoryVersionMode")]
+    pub(crate) repository_version_mode: String,
+    #[serde(default)]
     pub(crate) description: String,
-    #[serde(rename = "childDirectory")]
+    #[serde(default, rename = "childDirectory")]
     pub(crate) child_directory: bool,
-    #[serde(rename = "originPath")]
+    #[serde(default, rename = "originPath")]
     pub(crate) origin_path: String,
-    #[serde(rename = "originUrl")]
+    #[serde(default, rename = "originUrl")]
     pub(crate) origin_url: String,
+    // A v2 source carries an optional parent id. A packaged top-level source
+    // keeps it empty; the Java 1.8.8 writer always emits the key, so an
+    // exported repository must round-trip it instead of being rejected.
+    #[serde(default, rename = "parentId")]
+    pub(crate) parent_id: String,
+    #[serde(default)]
     pub(crate) overlay: bool,
-    #[serde(rename = "metadataOverride")]
+    #[serde(default, rename = "metadataOverride")]
     pub(crate) metadata_override: bool,
+    #[serde(default)]
+    pub(crate) categories: Vec<String>,
+    #[serde(default)]
     pub(crate) members: Vec<StoredMember>,
 }
 
@@ -102,14 +180,19 @@ pub(crate) struct StoredSource {
 pub(crate) struct StoredMember {
     pub(crate) kind: u8,
     pub(crate) id: String,
-    #[serde(rename = "parent")]
+    #[serde(default, rename = "parent")]
     pub(crate) parent_id: String,
+    #[serde(default)]
     pub(crate) url: String,
+    #[serde(default)]
     pub(crate) password: String,
-    #[serde(rename = "icon")]
+    #[serde(default, rename = "icon")]
     pub(crate) icon_url: String,
+    #[serde(default)]
     pub(crate) error: String,
+    #[serde(default)]
     pub(crate) searchable: bool,
+    #[serde(default)]
     pub(crate) lightweight: bool,
     #[serde(default)]
     pub(crate) title: String,
@@ -119,6 +202,8 @@ pub(crate) struct StoredMember {
     pub(crate) time: String,
     #[serde(default)]
     pub(crate) description: String,
+    #[serde(default)]
+    pub(crate) categories: Vec<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -287,7 +372,11 @@ pub(crate) struct RegistrySourceView {
     pub(crate) title: String,
     pub(crate) publisher: String,
     pub(crate) description: String,
+    /// Publisher avatar.
     pub(crate) avatar_url: String,
+    /// Repository or software icon, kept separate from the publisher avatar.
+    #[serde(default)]
+    pub(crate) icon_url: String,
     pub(crate) share_url: String,
     pub(crate) searchable: bool,
     pub(crate) child_directory: bool,
@@ -295,6 +384,10 @@ pub(crate) struct RegistrySourceView {
     pub(crate) origin_url: String,
     pub(crate) member_count: usize,
     pub(crate) built_in: bool,
+    /// Author-provided labels carried by this node, including the reserved
+    /// automatic ones.
+    #[serde(default)]
+    pub(crate) categories: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error_code: Option<String>,
 }
@@ -305,6 +398,10 @@ pub(crate) enum RegistrySourceKind {
     Official,
     Composite,
     SingleSoftware,
+    /// A `kind: 3` plain web source.
+    Web,
+    /// A `kind: 4` GitHub repository container.
+    Repository,
 }
 
 #[derive(Clone, Serialize)]
@@ -946,6 +1043,92 @@ impl SourceRegistry {
         Ok(self.mutation())
     }
 
+    /// Replaces the author labels of exactly one node, addressed by a source id
+    /// or a `sourceId::memberId` member id.
+    ///
+    /// The node itself is never rebuilt, so its access code and every other
+    /// field survive untouched. A packaged node is addressed the same way; its
+    /// labels are persisted in the baseline category overlay because the packed
+    /// asset is never rewritten. The reserved automatic labels
+    /// (`蓝奏云源` / `非蓝奏云源`) are re-added when present, so a manual edit
+    /// can never delete them.
+    pub(crate) fn set_node_categories(
+        &mut self,
+        expected_generation: u64,
+        node_id: &str,
+        categories: Vec<String>,
+    ) -> CoreResult<MutationResult> {
+        self.ensure_generation(expected_generation)?;
+        let node_id = node_id.trim();
+        // A packaged node's identity can be a namespaced repository source plus
+        // a member id, so it is bounded well above an ordinary source identity.
+        validate_text(node_id, 4_096, false, "节点身份")?;
+        let requested = categories::validated(&categories)?;
+        let mut next = self.overlay.clone();
+
+        if let Some(source) = next.sources.iter_mut().find(|source| source.id == node_id) {
+            source.categories = merge_manual(&source.categories, &requested);
+            next.generation = next.generation.saturating_add(1);
+            self.commit(next)?;
+            return Ok(self.mutation());
+        }
+
+        let mut owner = None;
+        for (source_index, source) in next.sources.iter().enumerate() {
+            if let Some(member_index) = source
+                .members
+                .iter()
+                .position(|member| format!("{}::{}", source.id, member.id) == node_id)
+            {
+                owner = Some((source_index, member_index));
+                break;
+            }
+        }
+        if let Some((source_index, member_index)) = owner {
+            let member = &mut next.sources[source_index].members[member_index];
+            member.categories = merge_manual(&member.categories, &requested);
+            next.generation = next.generation.saturating_add(1);
+            self.commit(next)?;
+            return Ok(self.mutation());
+        }
+
+        // A packaged node is addressed by node id, operation source id or share
+        // URL. Its labels live in the overlay because the asset is immutable.
+        let builtin = seed::baseline_nodes()?
+            .into_iter()
+            .find(|node| {
+                node.id == node_id || node.source_id == node_id || node.share_url == node_id
+            })
+            .ok_or_else(|| CoreError::invalid("SourceRegistry 节点不存在"))?;
+        let anchor = if builtin.id.is_empty() {
+            builtin.share_url.clone()
+        } else {
+            builtin.id.clone()
+        };
+        if let Some(entry) = next.baseline_categories.iter_mut().find(|entry| {
+            baseline_categories::matches_alias(
+                entry,
+                &builtin.id,
+                &builtin.source_id,
+                &builtin.share_url,
+            )
+        }) {
+            let previous = entry.categories.clone();
+            entry.categories = merge_manual(&previous, &requested);
+            entry.node_id = anchor;
+        } else {
+            if next.baseline_categories.len() >= MAX_NODE_CATEGORY_OVERRIDES {
+                return Err(CoreError::invalid("SourceRegistry 内置节点分类超过上限"));
+            }
+            let labels = merge_manual(&builtin.categories, &requested);
+            next.baseline_categories
+                .push(StoredBaselineCategory::new(anchor, labels));
+        }
+        next.generation = next.generation.saturating_add(1);
+        self.commit(next)?;
+        Ok(self.mutation())
+    }
+
     pub(crate) fn delete_sources(
         &mut self,
         expected_generation: u64,
@@ -995,6 +1178,8 @@ impl SourceRegistry {
         for category in &mut next.categories {
             category.source_ids.retain(|id| !matched.contains(id));
         }
+        next.baseline_categories
+            .retain(|entry| !matched.contains(&entry.node_id));
         next.retests
             .retain(|status| !matched.contains(&status.source_id));
         let missing = requested
@@ -1158,6 +1343,7 @@ impl SourceRegistry {
         source_ids: &[String],
         include_credentials: bool,
         credential_confirmation: &str,
+        repository_mode: Option<RepositoryExportMode>,
     ) -> CoreResult<ExportResult> {
         self.ensure_generation(expected_generation)?;
         if include_credentials && credential_confirmation != "export-source-access-codes" {
@@ -1179,11 +1365,29 @@ impl SourceRegistry {
             .filter(|source| selected.is_empty() || selected.contains(source.id.as_str()))
             .cloned()
             .collect::<Vec<_>>();
+        if !selected.is_empty() {
+            for id in &selected {
+                if !sources.iter().any(|source| source.id == *id)
+                    && self
+                        .baseline
+                        .registry_baseline_nodes()
+                        .iter()
+                        .any(|node| node.id == *id)
+                {
+                    sources.push(self.builtin_rule(id)?);
+                }
+            }
+        }
         if !selected.is_empty() && sources.len() != selected.len() {
             return Err(CoreError::invalid(
                 "SourceRegistry 导出 sourceIds 包含不存在项目",
             ));
         }
+        // A `kind: 4` container is turned into its static sources or kept as the
+        // subscription link before access codes are considered, so the choice
+        // gate always fires first and the static expansion is sanitized exactly
+        // like every other source.
+        sources = self.resolve_repository_exports(sources, repository_mode)?;
         if !include_credentials {
             for source in &mut sources {
                 source.password.clear();
@@ -1200,7 +1404,7 @@ impl SourceRegistry {
         .map_err(|_| CoreError::new("internal_error", "来源规则序列化失败", false))?;
         bytes.push(b'\n');
         if bytes.len() as u64 > MAX_RULE_BYTES {
-            return Err(CoreError::invalid("来源规则文件不能超过 512 KiB"));
+            return Err(CoreError::invalid("来源规则文件不能超过 8 MiB"));
         }
         atomic_write(&destination, &bytes, false)?;
         Ok(ExportResult {
@@ -1227,7 +1431,7 @@ impl SourceRegistry {
         bytes: &[u8],
     ) -> CoreResult<ImportResult> {
         self.ensure_generation(expected_generation)?;
-        let document: RuleDocument = serde_json::from_slice(&bytes)
+        let document: RuleDocument = serde_json::from_slice(bytes)
             .map_err(|_| CoreError::parse("仅支持严格的 v2 来源规则"))?;
         if document.version != RULE_VERSION {
             return Err(CoreError::parse("仅支持严格的 v2 来源规则"));
@@ -1240,13 +1444,24 @@ impl SourceRegistry {
         let mut added = 0;
         let mut duplicates = 0;
         let mut invalid = 0;
+        let mut absorbed = false;
         for mut source in document.sources {
             if validate_stored_source(&mut source).is_err() {
                 invalid += 1;
                 continue;
             }
             let key = source_content_key(&source);
-            if !known.insert(key) || next.sources.iter().any(|old| old.id == source.id) {
+            // A packaged source is never duplicated at the top level. When the
+            // import carries the same node as the built-in asset, its labels are
+            // folded into the baseline category overlay keyed by the packaged
+            // node's stable id instead, so the author's classification survives
+            // reopen without a second copy of the node.
+            let packaged = self.packaged_node_id(&source);
+            if !known.insert(key)
+                || packaged.is_some()
+                || next.sources.iter().any(|old| old.id == source.id)
+            {
+                absorbed |= self.absorb_baseline_categories(&mut next, packaged, &source)?;
                 duplicates += 1;
                 continue;
             }
@@ -1256,7 +1471,10 @@ impl SourceRegistry {
             next.retests.push(pending_retest(source_id));
             added += 1;
         }
-        if added > 0 {
+        // The baseline label overlay is itself part of the registry state, so a
+        // duplicate-only import that still classified a packaged node must be
+        // committed too.
+        if added > 0 || absorbed {
             next.generation = next.generation.saturating_add(1);
             self.commit(next)?;
         }
@@ -1389,8 +1607,13 @@ impl SourceRegistry {
             .unwrap_or_default()
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
+        let mut cancelled_ids = HashSet::new();
         for result in results {
             next.retests.retain(|old| old.source_id != result.source_id);
+            if !result.passed && result.error_code.as_deref() == Some("share_cancelled") {
+                cancelled_ids.insert(result.source_id);
+                continue;
+            }
             next.retests.push(StoredRetest {
                 source_id: result.source_id,
                 status: if result.passed {
@@ -1401,6 +1624,27 @@ impl SourceRegistry {
                 error_code: result.error_code.unwrap_or_default(),
                 tested_at_ms,
             });
+        }
+        if !cancelled_ids.is_empty() {
+            next.sources
+                .retain(|source| !cancelled_ids.contains(&source.id));
+            let mut matched = cancelled_ids.clone();
+            for node in self.baseline.registry_baseline_nodes() {
+                if cancelled_ids.contains(&node.id)
+                    || cancelled_ids.contains(&node.source_id)
+                    || cancelled_ids.contains(&node.share_url)
+                {
+                    if !next.hidden_baseline_ids.contains(&node.id) {
+                        next.hidden_baseline_ids.push(node.id.clone());
+                    }
+                    matched.extend([node.id, node.source_id, node.share_url]);
+                }
+            }
+            for category in &mut next.categories {
+                category.source_ids.retain(|id| !matched.contains(id));
+            }
+            next.retests
+                .retain(|status| !matched.contains(&status.source_id));
         }
         next.generation = next.generation.saturating_add(1);
         self.commit(next)?;
@@ -1487,6 +1731,7 @@ impl SourceRegistry {
             publisher: source.publisher.clone(),
             description: source.description.clone(),
             avatar_url: source.avatar.clone(),
+            icon_url: source.icon.clone(),
             share_url: source.url.clone(),
             searchable: source.searchable,
             child_directory: source.child_directory,
@@ -1498,6 +1743,7 @@ impl SourceRegistry {
                 .filter(|member| member.kind != 3)
                 .count(),
             built_in: false,
+            categories: source.categories.clone(),
             error_code: status.and_then(|status| match status.status {
                 RetestStatus::Pending => Some("not_tested".to_owned()),
                 RetestStatus::Passed => None,
@@ -1511,7 +1757,7 @@ impl SourceRegistry {
     }
 
     fn baseline_source_view(&self, node: &super::catalog::CatalogNode) -> RegistrySourceView {
-        let mut view = baseline_view(node);
+        let mut view = baseline_view(node, self.baseline_category_labels(node));
         if let Some(status) = self.overlay.retests.iter().find(|status| {
             status.source_id == node.id
                 || status.source_id == node.source_id
@@ -1530,6 +1776,20 @@ impl SourceRegistry {
         view
     }
 
+    /// The labels persisted for one packaged node. A built-in node is addressed
+    /// by node id, operation source id or share URL, so every alias is folded
+    /// into one union while first-seen order is preserved.
+    fn baseline_category_labels(&self, node: &CatalogNode) -> Vec<String> {
+        let mut combined = node.categories.clone();
+        for entry in &self.overlay.baseline_categories {
+            if baseline_categories::matches_alias(entry, &node.id, &node.source_id, &node.share_url)
+            {
+                combined.extend(entry.categories.iter().cloned());
+            }
+        }
+        normalize_categories(combined.iter())
+    }
+
     fn category_source_ids(&self, category_id: &str) -> CoreResult<Option<HashSet<String>>> {
         if category_id == "all" || category_id.trim().is_empty() {
             return Ok(None);
@@ -1545,13 +1805,98 @@ impl SourceRegistry {
     }
 
     fn known_content_keys(&self) -> HashSet<String> {
+        let mut keys = self.baseline_content_keys();
+        keys.extend(self.overlay.sources.iter().map(source_content_key));
+        keys
+    }
+
+    /// Content keys owned by the packaged baseline asset.
+    fn baseline_content_keys(&self) -> HashSet<String> {
         self.baseline
             .registry_baseline_nodes()
             .into_iter()
             .filter(|node| !node.share_url.is_empty())
-            .map(|node| format!("remote:{}", node.share_url))
-            .chain(self.overlay.sources.iter().map(source_content_key))
+            .map(|node| catalog_node_content_key(&node))
             .collect()
+    }
+
+    /// The stable packaged-node id this imported source duplicates, if any.
+    ///
+    /// A packaged node is addressed by node id, operation source id or share
+    /// URL, so all three aliases are matched; the node's own id is returned
+    /// because a member's catalog id is derived from it (`<owner>#<memberId>`).
+    fn packaged_node_id(&self, source: &StoredSource) -> Option<String> {
+        let identity = source_content_key(source);
+        let has_url = !source.url.is_empty() && source.url.contains("://");
+        self.baseline
+            .registry_baseline_nodes()
+            .into_iter()
+            .find(|node| {
+                node.id == source.id
+                    || node.source_id == source.id
+                    || (has_url
+                        && node.share_url.contains("://")
+                        && catalog_node_content_key(node) == identity)
+            })
+            .map(|node| node.id)
+    }
+
+    /// Folds an imported copy's author labels into the packaged node's baseline
+    /// category entry. The entry is keyed by the packaged node's stable id and
+    /// unioned on repeat, so an import that only re-states already known labels
+    /// stays idempotent.
+    fn absorb_baseline_categories(
+        &self,
+        next: &mut OverlayDocument,
+        anchor: Option<String>,
+        source: &StoredSource,
+    ) -> CoreResult<bool> {
+        let Some(anchor) = anchor else {
+            return Ok(false);
+        };
+        // The root and every member are separate catalog nodes, so each one's
+        // labels are stored under its own stable node id. A packaged composite
+        // names its members as `<owner>#<memberId>`, so both the member's own
+        // labels and the root's labels survive reopen without the asset being
+        // rewritten or the node being duplicated.
+        let mut entries = Vec::with_capacity(source.members.len() + 1);
+        if !source.categories.is_empty() {
+            entries.push((anchor.clone(), source.categories.clone()));
+        }
+        for member in &source.members {
+            if member.categories.is_empty() {
+                continue;
+            }
+            entries.push((format!("{anchor}#{}", member.id), member.categories.clone()));
+        }
+        let mut changed = false;
+        for (node_id, labels) in entries {
+            changed |= self.absorb_baseline_entry(next, node_id, &labels)?;
+        }
+        Ok(changed)
+    }
+
+    fn absorb_baseline_entry(
+        &self,
+        next: &mut OverlayDocument,
+        node_id: String,
+        labels: &[String],
+    ) -> CoreResult<bool> {
+        if let Some(entry) = next
+            .baseline_categories
+            .iter_mut()
+            .find(|entry| entry.node_id == node_id)
+        {
+            return Ok(entry.absorb_labels(labels));
+        }
+        if next.baseline_categories.len() >= MAX_NODE_CATEGORY_OVERRIDES {
+            return Err(CoreError::invalid("SourceRegistry 内置节点分类超过上限"));
+        }
+        next.baseline_categories.push(StoredBaselineCategory::new(
+            node_id,
+            normalize_categories(labels.iter()),
+        ));
+        Ok(true)
     }
 
     fn all_source_ids(&self) -> HashSet<String> {
@@ -1606,12 +1951,17 @@ fn stored_source_from_draft(draft: SourceDraft) -> CoreResult<(StoredSource, Str
         error: String::new(),
         publisher: String::new(),
         avatar: String::new(),
+        icon: String::new(),
+        repository_version: String::new(),
+        repository_version_mode: String::new(),
         description: String::new(),
         child_directory: false,
         origin_path: String::new(),
         origin_url: String::new(),
+        parent_id: String::new(),
         overlay: false,
         metadata_override: false,
+        categories: Vec::new(),
         members: Vec::new(),
     };
     validate_stored_source(&mut source)?;
@@ -1657,6 +2007,7 @@ fn stored_composite_from_draft(draft: CompositeDraft) -> CoreResult<StoredSource
             size: member.size,
             time: member.time,
             description: member.description,
+            categories: Vec::new(),
         })
         .collect();
     let mut source = StoredSource {
@@ -1670,12 +2021,17 @@ fn stored_composite_from_draft(draft: CompositeDraft) -> CoreResult<StoredSource
         error: String::new(),
         publisher: draft.publisher,
         avatar: draft.avatar_url,
+        icon: String::new(),
+        repository_version: String::new(),
+        repository_version_mode: String::new(),
         description: draft.description,
         child_directory: false,
         origin_path: String::new(),
         origin_url: String::new(),
+        parent_id: String::new(),
         overlay: false,
         metadata_override: false,
+        categories: Vec::new(),
         members,
     };
     validate_stored_source(&mut source)?;
@@ -1690,6 +2046,7 @@ fn validate_overlay(document: &OverlayDocument) -> CoreResult<()> {
         || document.categories.len() > MAX_CATEGORIES
         || document.hidden_baseline_ids.len() > MAX_USER_SOURCES
         || document.retests.len() > MAX_USER_SOURCES
+        || document.baseline_categories.len() > MAX_NODE_CATEGORY_OVERRIDES
     {
         return Err(CoreError::parse("SourceRegistry 项目数量超过限制"));
     }
@@ -1724,86 +2081,13 @@ fn validate_overlay(document: &OverlayDocument) -> CoreResult<()> {
             return Err(CoreError::parse("SourceRegistry 重测状态重复"));
         }
     }
-    Ok(())
-}
-
-fn validate_stored_source(source: &mut StoredSource) -> CoreResult<()> {
-    if source.v != RULE_VERSION || source.kind > 2 {
-        return Err(CoreError::parse("来源规则版本或 kind 无效"));
-    }
-    validate_text(&source.title, 160, false, "来源标题")?;
-    validate_text(&source.password, 64, true, "来源访问码")?;
-    validate_text(&source.error, 256, true, "来源错误")?;
-    validate_text(&source.publisher, 80, true, "来源发布者")?;
-    validate_text(&source.avatar, 2_048, true, "来源头像")?;
-    validate_text(&source.description, 4_000, true, "来源简介")?;
-    validate_text(&source.origin_path, 512, true, "来源路径")?;
-    validate_text(&source.origin_url, 2_048, true, "来源原始地址")?;
-    if source.kind == 1 {
-        validate_local_id(&source.id)?;
-        if !source.url.is_empty() || !source.password.is_empty() {
-            return Err(CoreError::parse("自建合集不能把身份伪装成远程地址"));
+    let mut baseline_nodes = HashSet::new();
+    for entry in &document.baseline_categories {
+        validate_text(&entry.node_id, 4_096, false, "内置节点身份")?;
+        if !baseline_nodes.insert(entry.node_id.clone()) {
+            return Err(CoreError::parse("SourceRegistry 内置节点分类重复"));
         }
-    } else {
-        let normalized = normalize_source_url(&source.url)?;
-        if !source.id.is_empty() && source.id != normalized {
-            return Err(CoreError::parse("远程来源 id 必须等于规范分享地址"));
-        }
-        source.id = normalized.clone();
-        source.url = normalized;
-    }
-    if source.members.len() > MAX_USER_SOURCES {
-        return Err(CoreError::parse("来源成员超过 4096 个"));
-    }
-    let mut ids = HashSet::new();
-    let mut folders = HashSet::new();
-    let mut content = HashSet::new();
-    for member in &mut source.members {
-        if !(1..=4).contains(&member.kind) {
-            return Err(CoreError::parse("来源成员 kind 无效"));
-        }
-        validate_identifier(&member.id, "memberId")?;
-        if !ids.insert(member.id.clone()) {
-            return Err(CoreError::parse("来源成员 id 重复"));
-        }
-        validate_text(&member.parent_id, 64, true, "成员父级")?;
-        validate_text(&member.password, 64, true, "成员访问码")?;
-        validate_text(&member.title, 512, true, "成员标题")?;
-        validate_text(&member.icon_url, 2_048, true, "成员图标")?;
-        validate_text(&member.error, 256, true, "成员错误")?;
-        validate_text(&member.size, 128, true, "成员大小")?;
-        validate_text(&member.time, 128, true, "成员时间")?;
-        validate_text(&member.description, 4_000, true, "成员简介")?;
-        if member.kind == 3 {
-            if !member.url.is_empty() || !member.password.is_empty() {
-                return Err(CoreError::parse("本地文件夹成员不能带远程地址或访问码"));
-            }
-            folders.insert(member.id.clone());
-        } else {
-            member.url = normalize_source_url(&member.url)?;
-            let key = format!("{}\n{}\n{}", member.parent_id, member.url, member.password);
-            if !content.insert(key) {
-                return Err(CoreError::parse("来源成员重复"));
-            }
-        }
-    }
-    for member in &source.members {
-        if !member.parent_id.is_empty() && !folders.contains(&member.parent_id) {
-            return Err(CoreError::parse("来源成员 parent 不存在或不是文件夹"));
-        }
-    }
-    if source.kind == 1
-        && source
-            .members
-            .iter()
-            .filter(|member| member.kind != 3)
-            .count()
-            < 2
-    {
-        return Err(CoreError::invalid("自建合集至少需要 2 个真实远程成员"));
-    }
-    if source.kind == 0 && !source.members.is_empty() {
-        return Err(CoreError::parse("普通远程来源不能包含 members"));
+        categories::validated(&entry.categories)?;
     }
     Ok(())
 }
@@ -1871,9 +2155,39 @@ fn validate_text(value: &str, max: usize, allow_empty: bool, label: &str) -> Cor
     Ok(())
 }
 
-fn normalize_source_url(value: &str) -> CoreResult<String> {
+pub(crate) fn normalize_source_url(value: &str) -> CoreResult<String> {
     normalize_public_share_url(value.trim(), &SecurityPolicy::Production)
         .map_err(|_| CoreError::invalid("来源分享地址无效或不受信任"))
+}
+
+/// A `kind: 3` plain web source is any public HTTP(S) page. It is normalized as
+/// a generic address on purpose: a non-Lanzou host keeps its own address instead
+/// of being sent through the Lanzou share parser and then the Lanzou browser.
+///
+/// The published contract (`market_repositories/source_doc.rs`) bounds `url` as
+/// text and does not pin the web kind to HTTPS, so a plain HTTP page is legal and
+/// must not be rejected here. Only a link with no usable host, embedded
+/// credentials, or a non-HTTP scheme is unusable.
+pub(crate) fn normalize_web_source_url(value: &str) -> CoreResult<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 2_048
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(CoreError::invalid("网页来源地址格式无效"));
+    }
+    if trimmed.contains('\\') {
+        return Err(CoreError::invalid("网页来源地址格式无效"));
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| CoreError::invalid("网页来源地址无效"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none()
+    {
+        return Err(CoreError::invalid("网页来源必须是有效的公开 HTTP(S) 地址"));
+    }
+    Ok(parsed.to_string())
 }
 
 fn validate_rules_url_with_resolver<F>(value: &str, resolver: F) -> CoreResult<Url>
@@ -1982,7 +2296,7 @@ pub(crate) fn fetch_rules_bytes(value: &str) -> CoreResult<Vec<u8>> {
             .and_then(|value| value.parse::<u64>().ok())
             .is_some_and(|length| length > MAX_RULE_BYTES)
         {
-            return Err(CoreError::invalid("来源规则文件不能超过 512 KiB"));
+            return Err(CoreError::invalid("来源规则文件不能超过 8 MiB"));
         }
         if let Some(media_type) = response
             .headers()
@@ -2003,14 +2317,14 @@ pub(crate) fn fetch_rules_bytes(value: &str) -> CoreResult<Vec<u8>> {
             .read_to_end(&mut bytes)
             .map_err(CoreError::io)?;
         if bytes.len() as u64 > MAX_RULE_BYTES {
-            return Err(CoreError::invalid("来源规则文件不能超过 512 KiB"));
+            return Err(CoreError::invalid("来源规则文件不能超过 8 MiB"));
         }
         return Ok(bytes);
     }
     Err(CoreError::remote("来源规则跳转次数过多", false))
 }
 
-fn parse_plain_source_line(value: &str, category_id: &str) -> CoreResult<SourceDraft> {
+pub(crate) fn parse_plain_source_line(value: &str, category_id: &str) -> CoreResult<SourceDraft> {
     let tokens = tokenize_links(value)?;
     if tokens.len() != 1 || tokens[0].start_utf16 != 0 || tokens[0].kind != LinkKind::LanzouShare {
         return Err(CoreError::invalid(
@@ -2070,11 +2384,16 @@ fn parse_registry_kind(value: &str) -> CoreResult<Option<RegistrySourceKind>> {
         "official" => Ok(Some(RegistrySourceKind::Official)),
         "composite" => Ok(Some(RegistrySourceKind::Composite)),
         "singleSoftware" | "single_software" => Ok(Some(RegistrySourceKind::SingleSoftware)),
+        "web" => Ok(Some(RegistrySourceKind::Web)),
+        "repository" => Ok(Some(RegistrySourceKind::Repository)),
         _ => Err(CoreError::invalid("SourceRegistry kind 无效")),
     }
 }
 
-fn baseline_view(node: &super::catalog::CatalogNode) -> RegistrySourceView {
+fn baseline_view(
+    node: &super::catalog::CatalogNode,
+    categories: Vec<String>,
+) -> RegistrySourceView {
     RegistrySourceView {
         id: node.id.clone(),
         kind: match node.kind {
@@ -2082,12 +2401,17 @@ fn baseline_view(node: &super::catalog::CatalogNode) -> RegistrySourceView {
             CatalogNodeKind::SingleSoftware | CatalogNodeKind::File => {
                 RegistrySourceKind::SingleSoftware
             }
+            CatalogNodeKind::Web => RegistrySourceKind::Web,
+            CatalogNodeKind::Repository => RegistrySourceKind::Repository,
             CatalogNodeKind::RemoteSource | CatalogNodeKind::Folder => RegistrySourceKind::Official,
         },
         title: node.title.clone(),
         publisher: node.publisher.clone(),
         description: node.description.clone(),
-        avatar_url: node.icon_url.clone(),
+        // `avatarUrl` is the publisher avatar and `iconUrl` the repository or
+        // software icon; the packaged asset carries them in different columns.
+        avatar_url: node.avatar_url.clone(),
+        icon_url: node.icon_url.clone(),
         share_url: node.share_url.clone(),
         searchable: node.searchable,
         child_directory: node.child_directory,
@@ -2095,6 +2419,7 @@ fn baseline_view(node: &super::catalog::CatalogNode) -> RegistrySourceView {
         origin_url: node.origin_url.clone(),
         member_count: usize::from(node.has_children),
         built_in: true,
+        categories,
         error_code: node.error_code.clone(),
     }
 }
@@ -2103,6 +2428,8 @@ fn source_kind(kind: u8) -> RegistrySourceKind {
     match kind {
         1 => RegistrySourceKind::Composite,
         2 => RegistrySourceKind::SingleSoftware,
+        3 => RegistrySourceKind::Web,
+        4 => RegistrySourceKind::Repository,
         _ => RegistrySourceKind::Official,
     }
 }
@@ -2125,8 +2452,9 @@ fn clean_query(value: &str) -> CoreResult<String> {
 
 fn source_content_key(source: &StoredSource) -> String {
     if source.kind != 1 {
-        return format!("remote:{}", source.url);
+        return remote_content_key(&source.url, matches!(source.kind, 3 | 4));
     }
+
     let mut members = source
         .members
         .iter()
@@ -2138,6 +2466,36 @@ fn source_content_key(source: &StoredSource) -> String {
         "composite:{}",
         URL_SAFE_NO_PAD.encode(members.join("\n").as_bytes())
     )
+}
+
+fn catalog_node_content_key(node: &CatalogNode) -> String {
+    remote_content_key(
+        &node.share_url,
+        matches!(
+            node.kind,
+            CatalogNodeKind::Web | CatalogNodeKind::Repository
+        ),
+    )
+}
+
+/// Only Lanzou share links share an identity across public mirror hosts. Web
+/// sources and repositories retain their normalized complete URL.
+fn remote_content_key(url: &str, full_url: bool) -> String {
+    let lanzou = Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(super::url::is_lanzou_host))
+        .unwrap_or(false);
+    if !full_url && lanzou {
+        format!("remote:{}", remote_identity(url))
+    } else {
+        format!("url:{url}")
+    }
+}
+
+fn remote_identity(url: &str) -> &str {
+    url.split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|index| &rest[index..]))
+        .unwrap_or(url)
 }
 
 fn random_local_id() -> String {
@@ -2186,7 +2544,7 @@ fn decode_cursor(value: &str, scope: &str) -> CoreResult<usize> {
     .map_err(|_| CoreError::invalid("SourceRegistry cursor 超出范围"))
 }
 
-fn validate_absolute_path(path: &Path, label: &str) -> CoreResult<PathBuf> {
+pub(crate) fn validate_absolute_path(path: &Path, label: &str) -> CoreResult<PathBuf> {
     if !path.is_absolute()
         || path.as_os_str().is_empty()
         || path
@@ -2226,7 +2584,7 @@ fn read_bounded(path: &Path, limit: u64) -> CoreResult<Vec<u8>> {
     Ok(bytes)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8], keep_backup: bool) -> CoreResult<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8], keep_backup: bool) -> CoreResult<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -2347,493 +2705,5 @@ fn sync_directory(path: &Path) -> CoreResult<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{fs, net::IpAddr};
-
-    use tempfile::tempdir_in;
-
-    use super::{
-        validate_rules_url_with_resolver, CategoryDraft, CompositeDraft, CompositeMemberDraft,
-        RegistryPageRequest, SourceDraft, SourceRegistry, SourceUpdateDraft,
-    };
-
-    fn temp_root() -> tempfile::TempDir {
-        tempdir_in(std::env::temp_dir()).unwrap()
-    }
-
-    fn source(url: &str, title: &str) -> SourceDraft {
-        SourceDraft {
-            title: title.to_owned(),
-            url: url.to_owned(),
-            password: "secret-code".to_owned(),
-            searchable: true,
-            category_id: String::new(),
-        }
-    }
-
-    #[test]
-    fn test_source_registry_requires_absolute_storage_root() {
-        let error = SourceRegistry::open("relative/cache").unwrap_err();
-        assert_eq!(error.code, "invalid_argument");
-    }
-
-    #[test]
-    fn test_source_registry_batch_import_is_cas_and_snapshot_is_password_free() {
-        let root = temp_root();
-        let mut registry = SourceRegistry::open(root.path()).unwrap();
-
-        let initial = registry.snapshot();
-        assert_eq!(initial.generation, 0);
-        assert_eq!(initial.baseline_count, 606);
-        assert_eq!(initial.user_count, 0);
-
-        let result = registry
-            .batch_import(
-                0,
-                vec![
-                    source("https://lanzoui.com/b123", "One"),
-                    source("https://www.lanzouw.com/b123", "Duplicate"),
-                ],
-            )
-            .unwrap();
-        assert_eq!(result.generation, 1);
-        assert_eq!(result.added, 1);
-        assert_eq!(result.duplicates, 1);
-
-        let serialized = serde_json::to_string(&registry.snapshot()).unwrap();
-        assert!(!serialized.contains("secret-code"));
-        assert!(!serialized.to_ascii_lowercase().contains("password"));
-
-        let stale = registry
-            .batch_import(0, vec![source("https://www.lanzouw.com/b456", "Stale")])
-            .unwrap_err();
-        assert_eq!(stale.code, "generation_conflict");
-        assert_eq!(registry.snapshot().generation, 1);
-    }
-
-    #[test]
-    fn test_source_registry_page_merges_baseline_and_overlay_without_secrets() {
-        let root = temp_root();
-        let mut registry = SourceRegistry::open(root.path()).unwrap();
-        registry
-            .batch_import(
-                0,
-                vec![source("https://www.lanzouw.com/custom-source", "Custom")],
-            )
-            .unwrap();
-
-        let page = registry
-            .page(RegistryPageRequest {
-                cursor: String::new(),
-                limit: 200,
-                query: "Custom".to_owned(),
-                category_id: "all".to_owned(),
-                kind: "all".to_owned(),
-                searchable: None,
-                child_directory: None,
-                built_in: None,
-            })
-            .unwrap();
-        assert_eq!(page.total, 1);
-        assert_eq!(page.sources[0].title, "Custom");
-        let serialized = serde_json::to_string(&page).unwrap();
-        assert!(!serialized.contains("secret-code"));
-        assert!(!serialized.to_ascii_lowercase().contains("password"));
-    }
-
-    #[test]
-    fn test_source_registry_plain_import_preview_is_password_free_and_commit_is_cas() {
-        let root = temp_root();
-        let mut registry = SourceRegistry::open(root.path()).unwrap();
-        let preview = registry
-            .preview_import_text(
-                0,
-                "https://www.lanzouw.com/b-private secret-code\nnot-a-link\nhttps://www.lanzouw.com/b-private duplicate",
-                "",
-            )
-            .unwrap();
-
-        assert_eq!(preview.valid.len(), 1);
-        assert_eq!(preview.duplicates.len(), 1);
-        assert_eq!(preview.invalid.len(), 1);
-        assert!(preview.valid[0].requires_code);
-        let json = serde_json::to_string(&preview).unwrap();
-        assert!(!json.contains("secret-code"));
-        assert!(!json.contains(" duplicate\""));
-        assert!(!json.to_ascii_lowercase().contains("\"password\":"));
-
-        let committed = registry
-            .commit_import_preview(0, &preview.preview_id)
-            .unwrap();
-        assert_eq!(committed.generation, 1);
-        assert_eq!(committed.added, 1);
-        assert_eq!(committed.duplicates, 1);
-        assert_eq!(committed.invalid, 1);
-        assert_eq!(
-            registry
-                .commit_import_preview(0, &preview.preview_id)
-                .unwrap_err()
-                .code,
-            "generation_conflict"
-        );
-    }
-
-    #[test]
-    fn test_source_registry_import_preview_expires_secret_bearing_state() {
-        let root = temp_root();
-        let mut registry = SourceRegistry::open(root.path()).unwrap();
-        let preview = registry
-            .preview_import_text(0, "https://www.lanzouw.com/preview-expiry private-code", "")
-            .unwrap();
-        registry
-            .pending_imports
-            .get_mut(&preview.preview_id)
-            .unwrap()
-            .created_at = std::time::Instant::now()
-            .checked_sub(super::IMPORT_PREVIEW_TTL + std::time::Duration::from_secs(1))
-            .unwrap();
-
-        let error = registry
-            .commit_import_preview(0, &preview.preview_id)
-            .unwrap_err();
-
-        assert_eq!(error.code, "preview_not_found");
-        assert!(registry.pending_imports.is_empty());
-    }
-
-    #[test]
-    fn test_source_registry_batch_import_text_is_rust_owned_and_line_granular() {
-        let root = temp_root();
-        let mut registry = SourceRegistry::open(root.path()).unwrap();
-
-        let result = registry
-            .batch_import_text(
-                0,
-                "https://lanzoui.com/text-one code-one\n\ninvalid line extra\nhttps://www.lanzouw.com/text-one code-two\nhttps://www.lanzouw.com/text-two",
-                "",
-            )
-            .unwrap();
-
-        assert_eq!(result.generation, 1);
-        assert_eq!(result.added, 2);
-        assert_eq!(result.duplicates, 1);
-        assert_eq!(result.invalid, 1);
-        assert_eq!(result.lines.len(), 4);
-        assert_eq!(result.lines[0].line, 1);
-        assert_eq!(result.lines[1].state, "invalid");
-        assert_eq!(result.lines[2].state, "duplicate");
-        assert_eq!(result.lines[3].state, "added");
-        let json = serde_json::to_string(&result).unwrap();
-        assert!(!json.contains("code-one"));
-        assert!(!json.to_ascii_lowercase().contains("password"));
-        assert!(registry
-            .snapshot()
-            .user_sources
-            .iter()
-            .all(|source| source.error_code.as_deref() == Some("not_tested")));
-    }
-
-    #[test]
-    fn test_source_registry_update_delete_and_category_membership_are_cas() {
-        let root = temp_root();
-        let mut registry = SourceRegistry::open(root.path()).unwrap();
-        registry
-            .batch_import_text(
-                0,
-                "https://www.lanzouw.com/manage-one old-code\nhttps://www.lanzouw.com/manage-two",
-                "",
-            )
-            .unwrap();
-        let ids = registry
-            .snapshot()
-            .user_sources
-            .iter()
-            .map(|source| source.id.clone())
-            .collect::<Vec<_>>();
-        registry
-            .upsert_category(
-                1,
-                CategoryDraft {
-                    id: "tools".to_owned(),
-                    title: "Tools".to_owned(),
-                    source_ids: Vec::new(),
-                },
-            )
-            .unwrap();
-        registry
-            .set_category_members(2, "tools", ids.clone())
-            .unwrap();
-        registry
-            .update_source(
-                3,
-                SourceUpdateDraft {
-                    source_id: ids[0].clone(),
-                    title: "Renamed".to_owned(),
-                    searchable: true,
-                    access_code: Some("new-code".to_owned()),
-                },
-            )
-            .unwrap();
-        let page = registry
-            .page(RegistryPageRequest {
-                cursor: String::new(),
-                limit: 100,
-                query: "Renamed".to_owned(),
-                category_id: "tools".to_owned(),
-                kind: "official".to_owned(),
-                searchable: Some(true),
-                child_directory: None,
-                built_in: Some(false),
-            })
-            .unwrap();
-        assert_eq!(page.total, 1);
-        assert_eq!(page.sources[0].title, "Renamed");
-
-        let deleted = registry.delete_sources(4, vec![ids[0].clone()]).unwrap();
-        assert_eq!(deleted.generation, 5);
-        assert_eq!(deleted.removed, 1);
-        assert_eq!(registry.snapshot().user_count, 1);
-        assert_eq!(
-            registry
-                .update_source(
-                    4,
-                    SourceUpdateDraft {
-                        source_id: ids[1].clone(),
-                        title: "stale".to_owned(),
-                        searchable: false,
-                        access_code: None,
-                    },
-                )
-                .unwrap_err()
-                .code,
-            "generation_conflict"
-        );
-    }
-
-    #[test]
-    fn test_source_registry_hiding_builtin_cleans_category_aliases() {
-        let root = temp_root();
-        let mut registry = SourceRegistry::open(root.path()).unwrap();
-        let node = registry
-            .baseline
-            .registry_baseline_nodes()
-            .into_iter()
-            .find(|node| node.id != node.source_id)
-            .expect("baseline contains separately addressed nodes");
-        registry
-            .upsert_category(
-                0,
-                CategoryDraft {
-                    id: "builtin-tools".to_owned(),
-                    title: "Built-in tools".to_owned(),
-                    source_ids: vec![node.id.clone()],
-                },
-            )
-            .unwrap();
-
-        let deleted = registry
-            .delete_sources(1, vec![node.source_id.clone()])
-            .unwrap();
-
-        assert!(deleted.hidden > 0);
-        assert!(registry.snapshot().categories[0].source_ids.is_empty());
-    }
-
-    #[test]
-    fn test_source_registry_rule_export_is_sanitized_by_default_and_gated_for_credentials() {
-        let root = temp_root();
-        let export_root = temp_root();
-        let safe_path = export_root.path().join("safe.json");
-        let secret_path = export_root.path().join("secret.json");
-        let mut registry = SourceRegistry::open(root.path()).unwrap();
-        registry
-            .batch_import_text(0, "https://www.lanzouw.com/export-gated private-code", "")
-            .unwrap();
-
-        registry
-            .export_rules(1, &safe_path, &[], false, "")
-            .unwrap();
-        assert!(!fs::read_to_string(&safe_path)
-            .unwrap()
-            .contains("private-code"));
-        assert_eq!(
-            registry
-                .export_rules(1, &secret_path, &[], true, "wrong")
-                .unwrap_err()
-                .code,
-            "credential_export_confirmation_required"
-        );
-        registry
-            .export_rules(1, &secret_path, &[], true, "export-source-access-codes")
-            .unwrap();
-        assert!(fs::read_to_string(&secret_path)
-            .unwrap()
-            .contains("private-code"));
-    }
-
-    #[test]
-    fn test_source_registry_rules_url_requires_https_public_addresses() {
-        let public = validate_rules_url_with_resolver("https://rules.example/sources.json", |_| {
-            Ok(vec!["93.184.216.34".parse::<IpAddr>().unwrap()])
-        })
-        .unwrap();
-        assert_eq!(public.as_str(), "https://rules.example/sources.json");
-        for value in [
-            "http://rules.example/sources.json",
-            "https://127.0.0.1/sources.json",
-            "https://rules.example:8443/sources.json",
-        ] {
-            assert!(validate_rules_url_with_resolver(value, |_| {
-                Ok(vec!["127.0.0.1".parse::<IpAddr>().unwrap()])
-            })
-            .is_err());
-        }
-    }
-
-    #[test]
-    fn test_source_registry_category_and_composite_crud_are_atomic() {
-        let root = temp_root();
-        let mut registry = SourceRegistry::open(root.path()).unwrap();
-        let imported = registry
-            .batch_import(
-                0,
-                vec![source(
-                    "https://www.lanzouw.com/category-source",
-                    "Categorized",
-                )],
-            )
-            .unwrap();
-        let source_id = registry.snapshot().user_sources[0].id.clone();
-
-        let category = registry
-            .upsert_category(
-                imported.generation,
-                CategoryDraft {
-                    id: "tools".to_owned(),
-                    title: "Tools".to_owned(),
-                    source_ids: vec![source_id],
-                },
-            )
-            .unwrap();
-        assert_eq!(category.generation, 2);
-
-        let composite = registry
-            .upsert_composite(
-                category.generation,
-                CompositeDraft {
-                    id: String::new(),
-                    title: "Bundle".to_owned(),
-                    publisher: "Publisher".to_owned(),
-                    avatar_url: String::new(),
-                    description: "Description".to_owned(),
-                    members: vec![
-                        CompositeMemberDraft::file("https://www.lanzouw.com/f1"),
-                        CompositeMemberDraft::file("https://www.lanzouw.com/f2"),
-                    ],
-                },
-            )
-            .unwrap();
-        assert_eq!(composite.generation, 3);
-        assert!(composite.source_id.starts_with("local:"));
-        let snapshot = registry.snapshot();
-        assert_eq!(snapshot.user_count, 2);
-        assert_eq!(
-            snapshot
-                .user_sources
-                .iter()
-                .find(|source| source.id == composite.source_id)
-                .and_then(|source| source.error_code.as_deref()),
-            Some("not_tested")
-        );
-
-        let deleted = registry
-            .delete_composite(composite.generation, &composite.source_id)
-            .unwrap();
-        assert_eq!(deleted.generation, 4);
-        assert_eq!(registry.snapshot().user_count, 1);
-    }
-
-    #[test]
-    fn test_source_registry_composite_retest_plan_keeps_one_logical_owner() {
-        let root = temp_root();
-        let mut registry = SourceRegistry::open(root.path()).unwrap();
-        let composite = registry
-            .upsert_composite(
-                0,
-                CompositeDraft {
-                    id: String::new(),
-                    title: "Retest Bundle".to_owned(),
-                    publisher: String::new(),
-                    avatar_url: String::new(),
-                    description: String::new(),
-                    members: vec![
-                        CompositeMemberDraft::file("https://www.lanzouw.com/retest-a"),
-                        CompositeMemberDraft::file("https://www.lanzouw.com/retest-b"),
-                    ],
-                },
-            )
-            .unwrap();
-
-        let plan = registry
-            .retest_plan(1, std::slice::from_ref(&composite.source_id))
-            .unwrap();
-        assert_eq!(plan.units.len(), 2);
-        assert!(plan
-            .units
-            .iter()
-            .all(|unit| unit.owner_id == composite.source_id));
-    }
-
-    #[test]
-    fn test_source_registry_rules_roundtrip_restore_backup_and_reset() {
-        let root = temp_root();
-        let export_root = temp_root();
-        let export_path = export_root.path().join("rules-v2.json");
-        let mut registry = SourceRegistry::open(root.path()).unwrap();
-        registry
-            .batch_import(
-                0,
-                vec![source("https://www.lanzouw.com/export-source", "Export")],
-            )
-            .unwrap();
-
-        let exported = registry
-            .export_rules(1, &export_path, &[], true, "export-source-access-codes")
-            .unwrap();
-        assert_eq!(exported.count, 1);
-        assert_eq!(exported.generation, 1);
-
-        let rules = fs::read_to_string(&export_path).unwrap();
-        assert!(rules.contains("\"version\": 2"));
-        assert!(rules.contains("secret-code"));
-
-        let reset = registry.reset_all(1).unwrap();
-        assert_eq!(reset.generation, 2);
-        assert_eq!(registry.snapshot().user_count, 0);
-        assert!(root.path().join("source-registry-v1.json.bak").is_file());
-
-        let restored = registry.restore_backup(2).unwrap();
-        assert_eq!(restored.generation, 3);
-        assert_eq!(registry.snapshot().user_count, 1);
-
-        let import_root = temp_root();
-        let mut imported = SourceRegistry::open(import_root.path()).unwrap();
-        let result = imported.import_rules(0, &export_path).unwrap();
-        assert_eq!(result.added, 1);
-        assert_eq!(imported.snapshot().user_count, 1);
-    }
-
-    #[test]
-    fn test_source_registry_rejects_unknown_overlay_fields_without_fallback() {
-        let root = temp_root();
-        fs::create_dir_all(root.path()).unwrap();
-        fs::write(
-            root.path().join("source-registry-v1.json"),
-            r#"{"schemaVersion":1,"generation":0,"sources":[],"categories":[],"hiddenBaselineIds":[],"retests":[],"legacy":true}"#,
-        )
-        .unwrap();
-
-        let error = SourceRegistry::open(root.path()).unwrap_err();
-        assert_eq!(error.code, "parse_error");
-    }
-}
+#[path = "source_registry_tests.rs"]
+mod tests;

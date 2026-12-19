@@ -23,9 +23,10 @@ use crate::{
 };
 
 use super::{
+    html, network_profile,
     transfer::{
-        inspect_payload_prefix, inspect_range_response, RangeRequest, RangeResponseAction,
-        RangeTransferResult, TransferControl, WorkerDirective, WorkerLease,
+        inspect_payload_prefix, inspect_range_response, EntityValidator, RangeRequest,
+        RangeResponseAction, RangeTransferResult, TransferControl, WorkerDirective, WorkerLease,
     },
     url::{
         reject_explicit_port_reference, validate_direct_target_with_resolver, validate_page_url,
@@ -33,6 +34,17 @@ use super::{
         ValidatedDirectTarget,
     },
 };
+
+fn with_download_stage(mut error: CoreError, stage: &'static str) -> CoreError {
+    if let Some(details) = error
+        .details
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        details.insert("stage".to_owned(), stage.into());
+    }
+    error
+}
 
 pub(crate) const ANDROID_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 Chrome/138 Mobile Safari/537.36";
 pub(crate) const DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
@@ -44,10 +56,50 @@ const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONSTRAINT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+pub(crate) enum OfficialResponse {
+    Body(String),
+    Redirect(String),
+}
+
 // Tokio's DNS resolver and parts of reqwest use spawn_blocking. Keeping the
 // bounded runtime process-wide means cancelling a call can detach work that the
 // OS has already started without making LibraryTransport::drop wait for it.
 static LIBRARY_RUNTIME: OnceCell<tokio::runtime::Runtime> = OnceCell::new();
+
+/// One cookie jar and connection pool for the whole process. Lanzou WAF cookies
+/// (`acw_sc__v2`, `x5sec`) and TLS sessions only help when every share/browse/
+/// download request reuses them; a per-transport jar made each call look like a
+/// brand-new client and invited the slider challenge.
+struct SharedProductionSession {
+    text_client: AsyncClient,
+    download_client: AsyncClient,
+    cookies: Arc<Jar>,
+}
+
+static PRODUCTION_SESSION: OnceCell<SharedProductionSession> = OnceCell::new();
+
+fn build_clients(
+    download_idle_timeout: Duration,
+) -> CoreResult<(AsyncClient, AsyncClient, Arc<Jar>)> {
+    let cookies = Arc::new(Jar::default());
+    let text_client = AsyncClient::builder()
+        .use_rustls_tls()
+        .cookie_provider(cookies.clone())
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(35))
+        .build()
+        .map_err(CoreError::from_reqwest)?;
+    let download_client = AsyncClient::builder()
+        .use_rustls_tls()
+        .cookie_provider(cookies.clone())
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(download_idle_timeout)
+        .build()
+        .map_err(CoreError::from_reqwest)?;
+    Ok((text_client, download_client, cookies))
+}
 
 static USER_VERIFICATION_COOKIES: Lazy<Mutex<HashMap<String, String>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
@@ -73,6 +125,10 @@ pub(crate) fn import_user_verification_cookie(raw_url: &str, cookie: &str) -> Co
         store.insert(key, value.to_owned());
         written += 1;
     }
+    drop(store);
+    // A verified cookie resolves the site's WAF state; let routing use it again
+    // immediately instead of waiting out the challenge cooldown.
+    network_profile::clear_challenged_host(&host);
     Ok(written)
 }
 
@@ -231,27 +287,37 @@ impl LibraryTransport {
         policy: SecurityPolicy,
         download_idle_timeout: Duration,
     ) -> CoreResult<Self> {
-        let cookies = Arc::new(Jar::default());
         let runtime_handle = library_runtime()?.handle().clone();
-        let (text_client, download_client) = {
-            let _runtime_guard = runtime_handle.enter();
-            let text_client = AsyncClient::builder()
-                .use_rustls_tls()
-                .cookie_provider(cookies.clone())
-                .redirect(Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(35))
-                .build()
-                .map_err(CoreError::from_reqwest)?;
-            let download_client = AsyncClient::builder()
-                .use_rustls_tls()
-                .cookie_provider(cookies.clone())
-                .redirect(Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .read_timeout(download_idle_timeout)
-                .build()
-                .map_err(CoreError::from_reqwest)?;
-            (text_client, download_client)
+        // Production always uses the fixed download idle timeout; the parameter is
+        // only meaningful for isolated test transports.
+        let download_idle_timeout = if matches!(&policy, SecurityPolicy::Production) {
+            DOWNLOAD_IDLE_TIMEOUT
+        } else {
+            download_idle_timeout
+        };
+        let (text_client, download_client, cookies) = match &policy {
+            SecurityPolicy::Production => {
+                let session = PRODUCTION_SESSION.get_or_try_init(|| {
+                    let _runtime_guard = runtime_handle.enter();
+                    build_clients(DOWNLOAD_IDLE_TIMEOUT).map(
+                        |(text_client, download_client, cookies)| SharedProductionSession {
+                            text_client,
+                            download_client,
+                            cookies,
+                        },
+                    )
+                })?;
+                (
+                    session.text_client.clone(),
+                    session.download_client.clone(),
+                    session.cookies.clone(),
+                )
+            }
+            #[cfg(test)]
+            SecurityPolicy::Test { .. } => {
+                let _runtime_guard = runtime_handle.enter();
+                build_clients(download_idle_timeout)?
+            }
         };
         Ok(Self {
             text_client,
@@ -281,6 +347,116 @@ impl LibraryTransport {
         self.get_guarded_constrained(value, referer, None, None)
     }
 
+    pub(crate) fn public_api_request(
+        &self,
+        method: reqwest::Method,
+        value: &str,
+        referer: &str,
+        operation: Option<&OperationHandle>,
+        deadline: Option<Instant>,
+    ) -> CoreResult<OfficialResponse> {
+        let url = validate_page_url(value, &self.policy)?;
+        let referer = validate_page_url(referer, &self.policy)?;
+        for attempt in 0..2 {
+            check_constraints(operation, deadline)?;
+            let request = self
+                .text_client
+                .request(method.clone(), url.clone())
+                .header(USER_AGENT, DESKTOP_USER_AGENT)
+                .header(REFERER, referer.as_str())
+                .header(ORIGIN, referer.origin().ascii_serialization())
+                .header(ACCEPT, "application/json");
+            let response = self.wait_for_request(request, operation, deadline)?;
+            if response.status().is_redirection() {
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| CoreError::parse("优享下载跳转缺少真实地址"))?;
+                let target = url
+                    .join(location)
+                    .map_err(|_| CoreError::parse("优享下载地址无效"))?;
+                self.validate_direct_url_constrained(target.as_str(), operation, deadline)?;
+                return Ok(OfficialResponse::Redirect(target.to_string()));
+            }
+            if !response.status().is_success() {
+                return Err(CoreError::remote(
+                    format!("优享公共接口 HTTP {}", response.status().as_u16()),
+                    response.status().is_server_error(),
+                ));
+            }
+            let text = self.read_text_constrained(response, operation, deadline)?;
+            if let Some(cookie) = acw::challenge_cookie(&text)? {
+                if attempt == 1 {
+                    return Err(CoreError::remote("优享公共接口验证失败", true));
+                }
+                self.cookies
+                    .add_cookie_str(&format!("acw_sc__v2={cookie}; Path=/"), &url);
+            } else {
+                return Ok(OfficialResponse::Body(text));
+            }
+        }
+        Err(CoreError::remote("优享公共接口未返回数据", true))
+    }
+
+    pub(crate) fn get_direct_bytes_limited(
+        &self,
+        value: &str,
+        referer: &str,
+        user_agent: &str,
+        limit: usize,
+        operation: Option<&OperationHandle>,
+    ) -> CoreResult<Vec<u8>> {
+        let referer = validate_page_url(referer, &self.policy)?;
+        let mut current = self.validate_direct_target_constrained(value, operation, None)?;
+        for _ in 0..=5 {
+            check_constraints(operation, None)?;
+            let client = self.download_client_for(&current)?;
+            let request = client
+                .get(current.url.clone())
+                .header(USER_AGENT, user_agent)
+                .header(REFERER, referer.as_str());
+            let mut response = self.wait_for_request(request, operation, None)?;
+            if response.status().is_redirection() {
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| CoreError::parse("云内容跳转缺少地址"))?;
+                let next = current
+                    .url
+                    .join(location)
+                    .map_err(|_| CoreError::parse("云内容跳转地址无效"))?;
+                current =
+                    self.validate_direct_target_constrained(next.as_str(), operation, None)?;
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err(CoreError::remote(
+                    format!("云内容请求 HTTP {}", response.status().as_u16()),
+                    response.status().is_server_error(),
+                ));
+            }
+            if response
+                .headers()
+                .get("Content-Type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.split(';').next() == Some("text/html"))
+            {
+                return Err(CoreError::parse("云内容返回了网页，未获得真实文件"));
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = self.wait_for_reqwest(response.chunk(), operation, None)? {
+                if bytes.len() + chunk.len() > limit {
+                    return Err(CoreError::remote("云内容超过允许的大小", false));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            return Ok(bytes);
+        }
+        Err(CoreError::remote("云内容跳转次数过多", false))
+    }
+
     pub(crate) fn get_guarded_constrained(
         &self,
         value: &str,
@@ -297,17 +473,18 @@ impl LibraryTransport {
         )
     }
 
-    pub(crate) fn get_guarded_verification_constrained(
+    pub(crate) fn get_guarded_verification_with_agent_constrained(
         &self,
         value: &str,
         referer: &str,
+        user_agent: &str,
         operation: Option<&OperationHandle>,
         deadline: Option<Instant>,
     ) -> CoreResult<Page> {
         self.get_guarded_scoped(
             value,
             referer,
-            ANDROID_USER_AGENT,
+            user_agent,
             UrlScope::Verification,
             operation,
             deadline,
@@ -356,6 +533,10 @@ impl LibraryTransport {
             if acw::challenge_cookie(&page.html)?.is_some() {
                 return Err(CoreError::remote("蓝奏 ACW 验证失败", true));
             }
+        }
+        if html::is_verification_challenge(&page.html) {
+            network_profile::mark_challenged(&page.url);
+            return Err(html::verification_required_error(&page.url));
         }
         Ok(page)
     }
@@ -441,9 +622,11 @@ impl LibraryTransport {
             ANDROID_USER_AGENT,
             operation,
             control,
+            &mut |_, _| Ok(()),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn download_guarded_range_to_with_agent(
         &self,
         value: &str,
@@ -453,6 +636,7 @@ impl LibraryTransport {
         user_agent: &str,
         operation: Option<&OperationHandle>,
         control: Option<(&TransferControl, WorkerLease)>,
+        record_validator: &mut dyn FnMut(&EntityValidator, RangeResponseAction) -> CoreResult<()>,
     ) -> CoreResult<RangeTransferResult> {
         check_download_constraints(operation, control)?;
         let existing_length = destination.metadata()?.len();
@@ -490,7 +674,7 @@ impl LibraryTransport {
                 Ok(response) => response,
                 Err(error) => {
                     check_download_constraints(operation, control)?;
-                    return Err(error);
+                    return Err(with_download_stage(error, "download_send"));
                 }
             };
             if response.status().is_redirection() {
@@ -524,6 +708,9 @@ impl LibraryTransport {
                     total_bytes: Some(range.offset),
                     validator: response_plan.validator,
                     restarted: false,
+                    final_url: current.url.to_string(),
+                    content_disposition: response_plan.content_disposition,
+                    content_type: response_plan.content_type,
                 });
             }
             let base_offset = if response_plan.action == RangeResponseAction::Append {
@@ -547,7 +734,7 @@ impl LibraryTransport {
                         Err(error) => {
                             destination.sync_all()?;
                             check_download_constraints(operation, control)?;
-                            return Err(error);
+                            return Err(with_download_stage(error, "download_body"));
                         }
                     };
                 let Some(chunk) = chunk else {
@@ -562,6 +749,10 @@ impl LibraryTransport {
                     if prefix.len() == 512 {
                         inspect_payload_prefix(&prefix)?;
                         prepare_range_destination(destination, response_plan.action, range.offset)?;
+                        if response_plan.action != RangeResponseAction::Append {
+                            destination.sync_all()?;
+                        }
+                        record_validator(&response_plan.validator, response_plan.action)?;
                         destination.write_all(&prefix)?;
                         written = written.saturating_add(prefix.len() as u64);
                         if prefix_bytes < chunk.len() {
@@ -584,6 +775,10 @@ impl LibraryTransport {
             if !prepared {
                 inspect_payload_prefix(&prefix)?;
                 prepare_range_destination(destination, response_plan.action, range.offset)?;
+                if response_plan.action != RangeResponseAction::Append {
+                    destination.sync_all()?;
+                }
+                record_validator(&response_plan.validator, response_plan.action)?;
                 destination.write_all(&prefix)?;
                 written = prefix.len() as u64;
             }
@@ -610,6 +805,9 @@ impl LibraryTransport {
                 total_bytes: total,
                 validator: response_plan.validator,
                 restarted: response_plan.action == RangeResponseAction::RestartFromZero,
+                final_url: current.url.to_string(),
+                content_disposition: response_plan.content_disposition,
+                content_type: response_plan.content_type,
             });
         }
         Err(CoreError::remote("文件下载跳转次数过多", false))
@@ -674,6 +872,130 @@ impl LibraryTransport {
             .resolve_to_addrs(host, addresses)
             .build()
             .map_err(CoreError::from_reqwest)
+    }
+
+    pub(crate) fn get_direct_text_constrained(
+        &self,
+        value: &str,
+        referer: &str,
+        user_agent: &str,
+        operation: Option<&OperationHandle>,
+        deadline: Option<Instant>,
+    ) -> CoreResult<Page> {
+        check_constraints(operation, deadline)?;
+        let mut current = self.validate_direct_target_constrained(value, operation, deadline)?;
+        let referer = validate_page_url(referer, &self.policy)?;
+        for _ in 0..=5 {
+            check_constraints(operation, deadline)?;
+            self.apply_user_verification_cookie(&current.url);
+            let cookie_header = self
+                .cookies
+                .cookies(&current.url)
+                .and_then(|value| value.to_str().ok().map(ToOwned::to_owned))
+                .filter(|value| !value.trim().is_empty())
+                .map_or_else(
+                    || "down_ip=1".to_owned(),
+                    |value| format!("{value}; down_ip=1"),
+                );
+            let client = self.download_client_for(&current)?;
+            let request = client
+                .get(current.url.clone())
+                .header(USER_AGENT, user_agent)
+                .header(ACCEPT_ENCODING, "gzip")
+                .header(COOKIE, cookie_header)
+                .header(REFERER, referer.as_str());
+            let response = self.wait_for_request(request, operation, deadline)?;
+            check_constraints(operation, deadline)?;
+            if response.status().is_redirection() {
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| CoreError::parse("直链验证跳转缺少地址"))?;
+                if matches!(self.policy, SecurityPolicy::Production) {
+                    reject_explicit_port_reference(location)
+                        .map_err(|_| CoreError::parse("直链验证跳转地址不受信任"))?;
+                }
+                let next = current
+                    .url
+                    .join(location)
+                    .map_err(|_| CoreError::parse("直链验证跳转地址无效"))?;
+                current =
+                    self.validate_direct_target_constrained(next.as_str(), operation, deadline)?;
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err(CoreError::remote(
+                    format!("直链验证页面 HTTP {}", response.status().as_u16()),
+                    response.status().is_server_error(),
+                ));
+            }
+            let final_url = response.url().to_string();
+            self.validate_direct_target_constrained(&final_url, operation, deadline)?;
+            let page = Page {
+                url: final_url,
+                html: self.read_text_constrained(response, operation, deadline)?,
+            };
+            if html::is_verification_challenge(&page.html) {
+                network_profile::mark_challenged(&page.url);
+                return Err(html::verification_required_error(&page.url));
+            }
+            return Ok(page);
+        }
+        Err(CoreError::parse("直链验证页面跳转次数过多"))
+    }
+
+    pub(crate) fn post_direct_form_constrained(
+        &self,
+        value: &str,
+        form: &BTreeMap<String, String>,
+        referer: &str,
+        user_agent: &str,
+        operation: Option<&OperationHandle>,
+        deadline: Option<Instant>,
+    ) -> CoreResult<String> {
+        check_constraints(operation, deadline)?;
+        let target = self.validate_direct_target_constrained(value, operation, deadline)?;
+        let referer = self.validate_direct_target_constrained(referer, operation, deadline)?;
+        if target.url.scheme() != referer.url.scheme()
+            || target.url.host_str() != referer.url.host_str()
+            || target.url.port_or_known_default() != referer.url.port_or_known_default()
+        {
+            return Err(CoreError::parse("直链验证接口离开了验证页面源"));
+        }
+        self.apply_user_verification_cookie(&target.url);
+        let request_origin = referer.url.origin().ascii_serialization();
+        let client = self.download_client_for(&target)?;
+        let request = client
+            .post(target.url)
+            .header(USER_AGENT, user_agent)
+            .header(ACCEPT, "application/json, text/javascript, */*")
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .header(ACCEPT_ENCODING, "gzip")
+            .header(REFERER, referer.url.as_str())
+            .header(ORIGIN, request_origin)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Sec-Fetch-Dest", "empty")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Site", "same-origin")
+            .form(form);
+        let response = self.wait_for_request(request, operation, deadline)?;
+        check_constraints(operation, deadline)?;
+        if response.status().is_redirection() {
+            return Err(CoreError::remote("直链验证接口尝试了非预期跳转", false));
+        }
+        if !response.status().is_success() {
+            return Err(CoreError::remote(
+                format!("直链验证接口 HTTP {}", response.status().as_u16()),
+                response.status().is_server_error(),
+            ));
+        }
+        let body = self.read_text_constrained(response, operation, deadline)?;
+        if html::is_verification_challenge(&body) {
+            network_profile::mark_challenged(referer.url.as_str());
+            return Err(html::verification_required_error(referer.url.as_str()));
+        }
+        Ok(body)
     }
 
     pub(crate) fn validate_direct_url_constrained(
@@ -741,10 +1063,14 @@ impl LibraryTransport {
             .post(url)
             .header(USER_AGENT, user_agent)
             .header(ACCEPT, "application/json, text/javascript, */*")
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             .header(ACCEPT_ENCODING, "gzip")
             .header(REFERER, referer_url.as_str())
             .header(ORIGIN, request_origin)
             .header("X-Requested-With", "XMLHttpRequest")
+            .header("Sec-Fetch-Dest", "empty")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Site", "same-origin")
             .form(form);
         let response = self.wait_for_request(request, operation, deadline)?;
         check_constraints(operation, deadline)?;
@@ -757,7 +1083,14 @@ impl LibraryTransport {
                 response.status().is_server_error(),
             ));
         }
-        self.read_text_constrained(response, operation, deadline)
+        let body = self.read_text_constrained(response, operation, deadline)?;
+        // A slider/WAF shell returned by the XHR is a verification request; the
+        // user must open the page that issued it, not this JSON endpoint.
+        if html::is_verification_challenge(&body) {
+            network_profile::mark_challenged(referer_url.as_str());
+            return Err(html::verification_required_error(referer_url.as_str()));
+        }
+        Ok(body)
     }
 
     fn get_following_validated(
@@ -787,7 +1120,25 @@ impl LibraryTransport {
                 .text_client
                 .get(current.clone())
                 .header(USER_AGENT, user_agent)
-                .header(ACCEPT_ENCODING, "gzip");
+                .header(
+                    ACCEPT,
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                )
+                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                .header(ACCEPT_ENCODING, "gzip")
+                .header("Cache-Control", "max-age=0")
+                .header("Upgrade-Insecure-Requests", "1")
+                .header("Sec-Fetch-Dest", "document")
+                .header("Sec-Fetch-Mode", "navigate")
+                .header(
+                    "Sec-Fetch-Site",
+                    if current_referer.is_some() {
+                        "same-origin"
+                    } else {
+                        "none"
+                    },
+                )
+                .header("Sec-Fetch-User", "?1");
             if let Some(referer) = &current_referer {
                 request = request.header(REFERER, referer.as_str());
             }
@@ -965,7 +1316,7 @@ fn check_download_constraints(
     }
 }
 
-fn library_runtime() -> CoreResult<&'static tokio::runtime::Runtime> {
+pub(crate) fn library_runtime() -> CoreResult<&'static tokio::runtime::Runtime> {
     LIBRARY_RUNTIME.get_or_try_init(|| {
         let async_workers = crate::parallelism::runtime_async_workers();
         let blocking_workers = crate::parallelism::runtime_blocking_workers();
@@ -1051,6 +1402,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_download_network_diagnostic_connect_failure_is_safe() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let transport = LibraryTransport::for_test(origin.clone()).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        let error = transport
+            .download_guarded_range_to(
+                &format!("{origin}/secret-marker.apk"),
+                &format!("{origin}/share"),
+                &mut file,
+                &RangeRequest::default(),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "network_error");
+        assert!(error.retriable);
+        let details = error.details.as_ref().unwrap();
+        assert_eq!(details["category"], "connect");
+        assert_eq!(details["stage"], "download_send");
+        let body = serde_json::to_string(&error.body()).unwrap();
+        assert!(!body.contains("secret-marker"));
+        assert!(!body.contains(&origin));
+    }
+
+    #[test]
+    fn test_download_network_diagnostic_truncated_body_is_safe() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\nshort",
+                )
+                .unwrap();
+        });
+        let transport = LibraryTransport::for_test(origin.clone()).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        let error = transport
+            .download_guarded_range_to(
+                &format!("{origin}/secret-marker.apk"),
+                &format!("{origin}/share"),
+                &mut file,
+                &RangeRequest::default(),
+                None,
+                None,
+            )
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.code, "network_error");
+        assert!(error.retriable);
+        let details = error.details.as_ref().unwrap();
+        assert!(matches!(
+            details["category"].as_str(),
+            Some("body" | "decode")
+        ));
+        assert_eq!(details["stage"], "download_body");
+        let body = serde_json::to_string(&error.body()).unwrap();
+        assert!(!body.contains("secret-marker"));
+        assert!(!body.contains(&origin));
+    }
+
+    #[test]
     fn test_guarded_get_blocks_redirect_outside_test_origin() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -1113,7 +1531,7 @@ mod tests {
             wait_cooperatively(Duration::from_secs(5), Some(&worker_operation), None)
         });
         thread::sleep(Duration::from_millis(40));
-        crate::operation::cancel(operation_id).unwrap();
+        crate::operation::cancel_with_preserve(operation_id, false).unwrap();
 
         let error = worker.join().unwrap().unwrap_err();
         assert_eq!(error.code, "cancelled");
@@ -1146,7 +1564,7 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(40));
         let started = Instant::now();
-        crate::operation::cancel(operation_id).unwrap();
+        crate::operation::cancel_with_preserve(operation_id, false).unwrap();
 
         let error = worker.join().unwrap().unwrap_err();
         assert_eq!(error.code, "cancelled");
@@ -1195,7 +1613,7 @@ mod tests {
             .unwrap();
 
         let cancel_started = Instant::now();
-        crate::operation::cancel(operation_id).unwrap();
+        crate::operation::cancel_with_preserve(operation_id, false).unwrap();
         let cancelled_result = call_finished_rx.recv_timeout(Duration::from_millis(300));
         if cancelled_result.is_err() {
             let _ = release_blocking_tx.send(());
@@ -1268,7 +1686,7 @@ mod tests {
         });
         accepted_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let started = Instant::now();
-        crate::operation::cancel(operation_id).unwrap();
+        crate::operation::cancel_with_preserve(operation_id, false).unwrap();
 
         let error = worker.join().unwrap().unwrap_err();
         assert_eq!(error.code, "cancelled");
@@ -1314,7 +1732,7 @@ mod tests {
         });
         headers_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let started = Instant::now();
-        crate::operation::cancel(operation_id).unwrap();
+        crate::operation::cancel_with_preserve(operation_id, false).unwrap();
 
         let error = worker.join().unwrap().unwrap_err();
         assert_eq!(error.code, "cancelled");
@@ -1535,7 +1953,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
         let started = Instant::now();
-        crate::operation::cancel(operation_id).unwrap();
+        crate::operation::cancel_with_preserve(operation_id, false).unwrap();
         let error = result_received
             .recv_timeout(Duration::from_millis(300))
             .expect("stalled download cancellation exceeded the idle timeout bound")
@@ -1850,5 +2268,96 @@ mod tests {
     fn test_user_verification_cookie_rejects_non_lanzou_hosts() {
         assert!(import_user_verification_cookie("https://example.com/", "x5sec=bad").is_err());
         assert!(import_user_verification_cookie("https://www.lanzouw.com/", "bad\nvalue").is_err());
+    }
+
+    #[test]
+    fn test_production_transports_share_one_cookie_jar_and_test_policy_does_not() {
+        let first = LibraryTransport::build(SecurityPolicy::Production).unwrap();
+        let second = LibraryTransport::build(SecurityPolicy::Production).unwrap();
+        assert!(Arc::ptr_eq(&first.cookies, &second.cookies));
+        assert_eq!(first.download_idle_timeout, DOWNLOAD_IDLE_TIMEOUT);
+        let isolated = LibraryTransport::for_test("http://127.0.0.1:9".to_owned()).unwrap();
+        assert!(!Arc::ptr_eq(&first.cookies, &isolated.cookies));
+    }
+
+    #[test]
+    fn test_page_get_challenge_is_reported_with_the_served_page_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server_origin = origin.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request);
+            let body = "<html><body>aliyun_waf</body></html>";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+        });
+        let transport = LibraryTransport::for_test(origin.clone()).unwrap();
+        let error = transport
+            .get_guarded(&format!("{origin}/source"), "")
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.code, "verification_required");
+        assert_eq!(
+            error
+                .details
+                .as_ref()
+                .and_then(|details| details.get("url"))
+                .and_then(serde_json::Value::as_str),
+            Some(format!("{server_origin}/source").as_str())
+        );
+    }
+
+    #[test]
+    fn test_xhr_challenge_is_reported_with_the_issuing_page_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server_origin = origin.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request);
+            let body = r#"{"zt":0,"inf":"aliyun_waf captcha slider"}"#;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+        });
+        let transport = LibraryTransport::for_test(origin.clone()).unwrap();
+        let mut form = BTreeMap::new();
+        form.insert("action".to_owned(), "downprocess".to_owned());
+        let error = transport
+            .post_form_constrained(
+                &format!("{origin}/ajaxm.php"),
+                &form,
+                &format!("{origin}/share"),
+                ANDROID_USER_AGENT,
+                None,
+                None,
+            )
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.code, "verification_required");
+        assert_eq!(
+            error
+                .details
+                .as_ref()
+                .and_then(|details| details.get("url"))
+                .and_then(serde_json::Value::as_str),
+            Some(format!("{server_origin}/share").as_str())
+        );
     }
 }
